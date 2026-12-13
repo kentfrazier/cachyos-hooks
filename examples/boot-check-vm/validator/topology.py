@@ -5,8 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Callable
+
+from validator.artifacts import stat_if_present
 
 
 _EFI_VARS = "/sys/firmware/efi/efivars"
@@ -73,16 +76,9 @@ def _run(argv: tuple[str, ...]) -> str:
     return result.stdout.decode("utf-8")
 
 
-def _present(path: Path) -> bool:
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
-    return True
-
-
 def _read(path: Path) -> bytes:
-    if path.is_symlink() or not path.is_file():
+    info = stat_if_present(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
         raise TopologyUnknown("expected a regular file while resolving boot topology")
     with path.open("rb") as file:
         data = file.read(2 * 1024 * 1024 + 1)
@@ -96,11 +92,14 @@ def _layers(root: Path) -> dict[str, str]:
     for name in ("usr/share/limine-entry-tool.d", "etc/limine-entry-tool.conf",
                  "etc/limine-entry-tool.d", "etc/default/limine"):
         path = root / name
-        if path.is_symlink():
+        info = stat_if_present(path)
+        if info is None:
+            continue
+        if stat.S_ISLNK(info.st_mode):
             raise TopologyUnknown("symlinked Limine tool settings are unsupported")
-        if name.endswith(".d") and _present(path):
-            paths.extend(sorted(path.glob("*.conf")))
-        elif _present(path):
+        if name.endswith(".d"):
+            paths.extend(sorted(entry for entry in path.iterdir() if entry.name.endswith(".conf")))
+        else:
             paths.append(path)
 
     settings = {}
@@ -135,7 +134,7 @@ def _package_layout(root: Path, run: Run) -> bool:
     if run(("/usr/bin/pacman-conf", "HookDir")).split() != ["/etc/pacman.d/hooks/"]:
         raise TopologyUnknown("custom ALPM hook directories are unsupported")
     hook_dir = root / "etc/pacman.d/hooks"
-    overrides = {path.name for path in hook_dir.glob("*.hook")}
+    overrides = {path.name for path in hook_dir.iterdir() if path.name.endswith(".hook")}
     if _PENDING_HOOK in overrides:
         if hashlib.sha256(_read(hook_dir / _PENDING_HOOK)).hexdigest() != _PENDING_HOOK_HASH:
             raise TopologyUnknown("the administrator pending hook differs from the audited example")
@@ -232,11 +231,11 @@ def _firmware(root: Path, mounts: list[dict], partition: str, run: Run) -> bool:
         raise TopologyUnknown("UEFI firmware variables are unavailable")
     variables_path = root / _EFI_VARS.lstrip("/")
     secure_boot = variables_path / f"SecureBoot-{_EFI_GLOBAL}"
-    if _present(secure_boot):
+    if stat_if_present(secure_boot) is not None:
         data = _read(secure_boot)
         if len(data) != 5 or data[4] != 0:
             raise TopologyUnknown("Secure Boot is active or its state cannot be established")
-    elif _present(variables_path / f"SetupMode-{_EFI_GLOBAL}"):
+    elif stat_if_present(variables_path / f"SetupMode-{_EFI_GLOBAL}") is not None:
         raise TopologyUnknown("Secure Boot firmware variables are incomplete")
     # Firmware without Secure Boot support (including non-secure OVMF) has neither variable.
     _smbios(root)
@@ -258,9 +257,9 @@ def _firmware(root: Path, mounts: list[dict], partition: str, run: Run) -> bool:
     if entries[0].lower() != partition.lower():
         raise TopologyInvalid("firmware selects a different partition than the mounted ESP")
 
-    if _present(variables_path / f"LoaderEntryOneShot-{_BLI_VENDOR}"):
+    if stat_if_present(variables_path / f"LoaderEntryOneShot-{_BLI_VENDOR}") is not None:
         raise TopologyUnknown("a one-shot Limine menu selection is pending")
-    return _present(variables_path / f"LoaderEntryDefault-{_BLI_VENDOR}")
+    return stat_if_present(variables_path / f"LoaderEntryDefault-{_BLI_VENDOR}") is not None
 
 
 def _fat_path(base: Path, relative: str) -> Path | None:
@@ -269,7 +268,7 @@ def _fat_path(base: Path, relative: str) -> Path | None:
         matches = [child for child in path.iterdir() if child.name.lower() == component.lower()]
         if not matches:
             return None
-        if len(matches) != 1 or matches[0].is_symlink():
+        if len(matches) != 1 or stat.S_ISLNK(matches[0].lstat().st_mode):
             raise TopologyUnknown("ambiguous or symlinked file on the ESP")
         path = matches[0]
     return path

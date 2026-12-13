@@ -19,14 +19,15 @@ PILOT_LIBRARY = Path("/usr/lib/cachyos-boot-check-pilot")
 module_dir = (PILOT_LIBRARY if Path(__file__).resolve().parent == PILOT_LIBRARY
               else Path("/usr/local/lib/boot-integrity-test/python"))
 sys.path.insert(0, str(module_dir))
-from validator.artifacts import InvalidArtifacts, UnknownArtifacts, digest, package_kernels, run
-from validator.check import BOOT_PARTITION_LOCK, check_inherited_boot_lock, inspect_deployment
+from validator.artifacts import InvalidArtifacts, UnknownArtifacts, digest, package_kernels, run, stat_if_present
+from validator.check import BOOT_PARTITION_LOCK, check_inherited_boot_lock, inspect_deployment, pacman_lock_present
 from validator.topology import TopologyInvalid, TopologyUnknown
 from validator.transaction import _parent_and_start, current_alpm_transaction
 
 
 BOOT = Path("/boot")
 DB_LOCK = Path("/var/lib/pacman/db.lck")
+REMOVAL_QUEUE = Path("/var/lib/limine/removed_kernels.list")
 RUNTIME = Path("/run/boot-integrity-freshness")
 TICKET = RUNTIME / "ticket.json"
 STAGED = RUNTIME / "staged.json"
@@ -40,11 +41,16 @@ PILOT_INSTALLER = Path("/usr/share/libalpm/scripts/limine-mkinitcpio-install")
 PILOT_INSTALLER_HASH = "9b66331315a73a0eaeb81c5e1f3c62ca3cd8150ac8e3c12cd3dc16431ea53206"
 PILOT_HOOK = Path("/etc/pacman.d/hooks/05-cachyos-boot-deployment-pending.hook")
 PILOT_HELPER = Path("/usr/lib/limine/mkinitcpio-deployment")
+LIMINE_STATUS_HOOKS = (
+    Path("/etc/boot/hooks/pre.d/05-cachyos-boot-prepare"),
+    Path("/etc/boot/hooks/post.d/99-cachyos-boot-complete"),
+)
 REUSE = (Path(sys.path[0]) / "boot_deployment.py").is_file()
 SYSTEMD_REPORTS = REUSE and (module_dir / "validator/mkinitcpio_reports.py").is_file()
 CONFIG_REPORTS = SYSTEMD_REPORTS and (module_dir / "validator/require_mkinitcpio_config_report").is_file()
 HOOK_REPORTS = CONFIG_REPORTS and (module_dir / "validator/require_mkinitcpio_hook_report").is_file()
 STOCK_REPORTS = HOOK_REPORTS and (module_dir / "stock-profile.json").is_file()
+POST_HOOK_STATUS = STOCK_REPORTS and (module_dir / "limine-post-hook-status").is_file()
 PRODUCER = "boot-integrity-vm-mkinitcpio-v1"
 if REUSE:
     from boot_deployment import KernelEvidence, UnverifiedDeployment, reused_kernels
@@ -57,7 +63,8 @@ if SYSTEMD_REPORTS:
     if STOCK_REPORTS:
         from validator import stock_ambient
 
-        PRODUCER = "boot-integrity-vm-mkinitcpio-stock-inputs-v1"
+        PRODUCER = ("boot-integrity-vm-mkinitcpio-post-hooks-v1" if POST_HOOK_STATUS
+                    else "boot-integrity-vm-mkinitcpio-stock-inputs-v1")
         # Allow two bounded native reports, JSON encoding, and a transaction ticket.
         RECORD_LIMIT = 1024 * 1024
     elif HOOK_REPORTS:
@@ -360,7 +367,8 @@ def write_completion(receipt, generation):
 def complete():
     # This pinned profile has boot-tested initramfs images whose release may
     # appear only in depmod metadata. Its generated image must still match.
-    with inspect_deployment(True, exclusive=True, allow_module_free=True) as (topology, kernels, transaction):
+    with inspect_deployment(True, exclusive=True, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         ticket = active_ticket(transaction)
         generation = ticket["generation"]
         require_pending("alpm", generation)
@@ -368,13 +376,28 @@ def complete():
         if (staged.get("generation") != generation
                 or staged["images"] != {kernel.release: kernel.initramfs_digest for kernel in kernels}):
             raise UnknownArtifacts("Deployed images do not match a complete set of fresh builds.")
-        write_completion(snapshot(topology, kernels), generation)
+        receipt = snapshot(topology, kernels)
+        recheck()
+        write_completion(receipt, generation)
     print("VM freshness: verified both published images in the same ALPM transaction")
 
 
-def installer_identity(fd):
+def installer_identity(fd, pid=None):
     lock = check_inherited_boot_lock(fd)
-    pid = os.getppid()
+    parent = os.getppid()
+    if pid is None:
+        pid = parent
+    else:
+        # The pinned installer calls the adapters directly. Bash may add a
+        # subprocess for the generator wrapper's command substitution.
+        for _ in range(4):
+            if parent <= 1:
+                raise UnknownArtifacts("The installer PID is not an ancestor of the checker.")
+            if parent == pid:
+                break
+            parent, _ = _parent_and_start(Path("/proc") / str(parent))
+        else:
+            raise UnknownArtifacts("The installer PID is not an ancestor of the checker.")
     directory = Path("/proc") / str(pid)
     _, start = _parent_and_start(directory)
     if (not os.path.samestat((directory / "fd" / str(fd)).stat(), lock)
@@ -383,20 +406,55 @@ def installer_identity(fd):
     return [pid, start, fd, lock.st_dev, lock.st_ino]
 
 
-def prepare_deployment(fd):
-    installer = installer_identity(fd)
-    if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
+def prepare_deployment(fd, pid=None):
+    installer = installer_identity(fd, pid)
+    if not POST_HOOK_STATUS and (module_dir == PILOT_LIBRARY or STOCK_REPORTS):
         try:
             require_pilot_integration()
         except UnknownArtifacts as error:
             print(f"Boot check: {error} Image builds can continue.", file=sys.stderr)
             return
-    source = "alpm" if DB_LOCK.exists() else "manual"
-    if source == "alpm":
-        generation = active_ticket()["generation"]
-        require_pending(source, generation)
-    else:
+    try:
+        source = "alpm" if pacman_lock_present(DB_LOCK) else "manual"
+        if source == "alpm":
+            generation = active_ticket()["generation"]
+            require_pending(source, generation)
+    except (UnknownArtifacts, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        if not POST_HOOK_STATUS:
+            raise
+        # An unconfirmed lock or transaction cannot establish the context
+        # for verification. Invalidate the old receipt before building.
+        mark_pending("alpm")
+        print("VM freshness: marked ALPM deployment pending without confirmed pacman records")
+        if isinstance(error, UnknownArtifacts):
+            reason = str(error)
+        elif isinstance(error, FileNotFoundError):
+            reason = "The pacman ticket or one of the pending records is missing."
+        else:
+            reason = f"Could not read pacman verification state ({type(error).__name__})."
+        print(f"Boot check: Could not confirm the pacman pending record. {reason}", file=sys.stderr)
+        print("Boot check: Image builds can continue while verification is pending. "
+              "Run limine-mkinitcpio after the package operation finishes or a stale lock is resolved.",
+              file=sys.stderr)
+        return
+    if source == "manual":
         generation = mark_pending(source)
+    # A manual rebuild invalidates the old receipt before checking whether
+    # this installer can provide evidence. Only evidence failures can be skipped.
+    try:
+        record_preparation(installer, source, generation)
+    except (InvalidArtifacts, TopologyInvalid, UnknownArtifacts, TopologyUnknown, OSError,
+            subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        if not POST_HOOK_STATUS:
+            raise
+        print(f"Boot check: {error}", file=sys.stderr)
+        print("Boot check: Image builds can continue while verification is pending.",
+              file=sys.stderr)
+
+
+def record_preparation(installer, source, generation):
+    if POST_HOOK_STATUS:
+        require_pilot_integration()
     try:
         kernels = package_kernels(command("/usr/bin/pacman", "-Ql")) if REUSE else {}
         inputs = build_inputs(command("/usr/bin/pacman", "-Q"),
@@ -404,8 +462,11 @@ def prepare_deployment(fd):
     except (OSError, ValueError, subprocess.SubprocessError, UnknownArtifacts, InvalidArtifacts):
         print("VM freshness: could not capture build inputs before building.", file=sys.stderr)
         inputs = None
-    write_record(PREPARED, {"source": source, "generation": generation, "installer": installer,
-                            "build_inputs": inputs})
+    prepared = {"source": source, "generation": generation, "installer": installer,
+                "build_inputs": inputs}
+    if POST_HOOK_STATUS:
+        prepared.update(report_workspace=None, reported_releases=[])
+    write_record(PREPARED, prepared)
     if source == "alpm":
         print("VM freshness: prepared ALPM deployment under inherited lock")
     else:
@@ -437,6 +498,73 @@ def read_manifest(path):
     return images
 
 
+def report_workspace(path):
+    if not re.fullmatch(r"/tmp/limine-mkinitcpio\.[A-Za-z0-9]+", str(path)):
+        raise UnknownArtifacts("Unexpected Limine report workspace.")
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700 or path.resolve(strict=True) != path):
+        raise UnknownArtifacts("The Limine report workspace is not private.")
+    return [str(path), info.st_dev, info.st_ino]
+
+
+def read_preparation():
+    try:
+        prepared, _ = read_record(PREPARED)
+    except FileNotFoundError as error:
+        if not POST_HOOK_STATUS:
+            raise
+        raise UnknownArtifacts("No verification preparation was recorded for this rebuild.") from error
+    return prepared
+
+
+def register_build_report(fd, pid, release, output):
+    prepared = read_preparation()
+    if prepared["installer"] != installer_identity(fd, pid) or prepared["build_inputs"] is None:
+        raise UnknownArtifacts("No verified preparation for this mkinitcpio build.")
+    require_pending(prepared["source"], prepared["generation"])
+    try:
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", release)
+                or Path(output).name != "initramfs"):
+            raise UnknownArtifacts("Unsupported stock initramfs build.")
+        directory = Path(output).parent
+        workspace = report_workspace(directory)
+        report = directory / f"{release}.systemd-inputs"
+        if (prepared["report_workspace"] not in (None, workspace)
+                or release in prepared["reported_releases"] or stat_if_present(report) is not None):
+            raise UnknownArtifacts("The installer repeated a build or changed workspaces.")
+    except (UnknownArtifacts, OSError):
+        prepared["build_inputs"] = None
+        write_record(PREPARED, prepared)
+        raise
+    prepared["report_workspace"] = workspace
+    prepared["reported_releases"].append(release)
+    write_record(PREPARED, prepared)
+    print(report)
+
+
+def post_hook_builds(prepared, actual):
+    workspace = prepared["report_workspace"]
+    releases = prepared["reported_releases"]
+    if workspace is None or not releases:
+        raise UnknownArtifacts("No mkinitcpio builds were recorded for this installer.")
+    directory = Path(workspace[0])
+    if report_workspace(directory) != workspace:
+        raise UnknownArtifacts("The installer report workspace changed before completion.")
+    # Limine keeps this file until the installer exits. The registration
+    # refusal may not have been saved if the checker or its state write failed.
+    try:
+        (directory / "initramfs-fallback").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise UnknownArtifacts("The installer generated a fallback initramfs.")
+    images = {package: image for package, image in actual.items() if image[0] in releases}
+    if len(images) != len(releases):
+        raise UnknownArtifacts("The build reports include an unknown kernel release.")
+    return directory, images
+
+
 def check_systemd_report(package, evidence):
     if CONFIG_REPORTS and (not isinstance(evidence, dict) or "configuration" not in evidence):
         raise UnknownArtifacts(f"The input report for {package} lacks configuration evidence.")
@@ -455,12 +583,12 @@ def check_systemd_report(package, evidence):
         raise UnknownArtifacts(f"{label} for {package} no longer matches: {error}") from error
 
 
-def systemd_build_evidence(manifest, images, actual, previous):
+def systemd_build_evidence(directory, images, actual, previous):
     retained = previous.get("systemd_reports", {}) if previous else {}
     reports = {}
     for package, (release, _, image_hash) in actual.items():
         if package in images:
-            path = Path(manifest).parent / f"{release}.systemd-inputs"
+            path = directory / f"{release}.systemd-inputs"
             reports[package] = mkinitcpio_reports.read_report(
                 path, release=release, image_hash=image_hash, require_config=CONFIG_REPORTS,
                 require_hooks=HOOK_REPORTS, require_stock=STOCK_REPORTS
@@ -473,31 +601,52 @@ def systemd_build_evidence(manifest, images, actual, previous):
     return reports
 
 
-def complete_deployment(fd, manifest):
+def complete_deployment(fd, manifest=None, *, pid=None):
+    if POST_HOOK_STATUS:
+        if os.environ.get("KERNEL_INSTALL_STATUS") != "success":
+            raise UnknownArtifacts("Limine did not report a successful kernel installation.")
+        try:
+            REMOVAL_QUEUE.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise UnknownArtifacts("Could not check whether Limine has queued kernel removals.") from error
+        else:
+            raise UnknownArtifacts("Limine kernel removal cleanup is still queued. "
+                                   "Rebuild after Limine finishes cleanup to verify the deployment.")
+        # Only the report binds the fresh build to the deployed initramfs.
+        if not SYSTEMD_REPORTS:
+            raise UnknownArtifacts("This profile requires native mkinitcpio reports.")
     if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
         require_pilot_integration()
-    prepared, _ = read_record(PREPARED)
+    prepared = read_preparation()
     source = prepared["source"]
-    if source not in {"alpm", "manual"} or prepared["installer"] != installer_identity(fd):
+    if source not in {"alpm", "manual"} or prepared["installer"] != installer_identity(fd, pid):
         raise UnknownArtifacts("No preparation for this installer and boot partition lock.")
     generation = prepared["generation"]
     with inspect_deployment(source == "alpm", inherited_fd=fd,
-                            exclusive=True, allow_module_free=True) as (topology, kernels, transaction):
+                            exclusive=True, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         ticket = active_ticket(transaction) if source == "alpm" else {}
         if source == "alpm" and ticket["generation"] != generation:
             raise UnknownArtifacts("The prepared deployment is from an earlier package transaction.")
         require_pending(source, generation)
-        if prepared["build_inputs"] is None:
-            raise UnknownArtifacts("The guest build inputs were unavailable before deployment.")
         actual = {kernel.package: (kernel.release, kernel.kernel_digest, kernel.initramfs_digest)
                   for kernel in kernels}
-        images = read_manifest(manifest)
+        if POST_HOOK_STATUS:
+            directory, images = post_hook_builds(prepared, actual)
+        if prepared["build_inputs"] is None:
+            message = ("Build preparation was unavailable or invalidated during this run." if POST_HOOK_STATUS
+                       else "The guest build inputs were unavailable before deployment.")
+            raise UnknownArtifacts(message)
+        if not POST_HOOK_STATUS:
+            directory, images = Path(manifest).parent, read_manifest(manifest)
         versions = command("/usr/bin/pacman", "-Q")
         inputs = build_inputs(versions, {kernel.package: kernel.release for kernel in kernels})
         if inputs != prepared["build_inputs"]:
             raise UnknownArtifacts("The guest build inputs changed during deployment.")
         previous = ticket.get("previous")
-        reports = systemd_build_evidence(manifest, images, actual, previous) if SYSTEMD_REPORTS else None
+        reports = systemd_build_evidence(directory, images, actual, previous) if SYSTEMD_REPORTS else None
         receipt = snapshot(topology, kernels, source=source, versions=versions, inputs=inputs, reports=reports)
         reused = ()
         if REUSE:
@@ -512,6 +661,9 @@ def complete_deployment(fd, manifest):
                 raise UnknownArtifacts(str(error)) from error
         elif images != actual:
             raise UnknownArtifacts("Deployed images do not match a complete set of fresh builds.")
+        if POST_HOOK_STATUS:
+            command("/usr/bin/sync", "-f", str(BOOT))
+        recheck()
         write_completion(receipt, generation)
     for package in sorted(reused):
         print(f"VM freshness: reused verified image for {package}")
@@ -524,7 +676,8 @@ def complete_deployment(fd, manifest):
 def verify(pacman_hook):
     if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
         require_pilot_integration()
-    with inspect_deployment(pacman_hook, allow_module_free=True) as (topology, kernels, transaction):
+    with inspect_deployment(pacman_hook, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         receipt, data = read_record(ROOT_RECORD)
         esp, _ = read_record(esp_record())
         source = receipt.get("source")
@@ -548,11 +701,15 @@ def verify(pacman_hook):
             "schema": 1, "generation": generation, "state": "complete",
         } or esp != sidecar(data, generation)):
             raise UnknownArtifacts("Deployment receipt does not match the current boot state.")
+        recheck()
 
 
 def require_pilot_integration():
     templates = module_dir / "stock-integration" if STOCK_REPORTS else PILOT_LIBRARY / "integration"
-    for path in (PILOT_HOOK, PILOT_HELPER):
+    profile = read_record(module_dir / "stock-profile.json")[0] if STOCK_REPORTS else None
+    programs = profile["programs"].copy() if profile is not None else {}
+    paths = (PILOT_HOOK, *LIMINE_STATUS_HOOKS) if POST_HOOK_STATUS else (PILOT_HOOK, PILOT_HELPER)
+    for path in paths:
         try:
             status = path.lstat()
             current = path.read_bytes() if stat.S_ISREG(status.st_mode) else None
@@ -562,21 +719,49 @@ def require_pilot_integration():
         if (status.st_uid != 0 or status.st_mode & 0o022
                 or current != expected):
             raise UnknownArtifacts("The packaged pilot's integration is absent or has changed.")
-    if STOCK_REPORTS:
-        profile, _ = read_record(module_dir / "stock-profile.json")
-        for name, checksum in profile["programs"].items():
-            path = Path(name)
-            try:
-                status = path.lstat()
-                if (not stat.S_ISREG(status.st_mode) or status.st_uid != 0 or status.st_mode & 0o022
-                        or digest(path, "stock profile program") != checksum):
-                    raise UnknownArtifacts(f"The stock profile program has changed: {name}")
-            except (OSError, InvalidArtifacts) as error:
-                raise UnknownArtifacts(f"The stock profile program is unavailable: {name}") from error
+    if POST_HOOK_STATUS:
+        # Limine can continue after these hooks warn. Topology requires the
+        # packaged EFI binary and rejects config enrollment. The hash-warning
+        # hook only reports.
+        allowed = profile["allowed_boot_hooks"]
+        for path in LIMINE_STATUS_HOOKS:
+            directory = path.parent
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                    or directory.resolve(strict=True) != directory):
+                raise UnknownArtifacts(f"The Limine hook directory is not protected: {directory}")
+            active = set()
+            for hook in directory.iterdir():
+                if hook.name.startswith(".") or hook.name.endswith(".disabled"):
+                    continue
+                try:
+                    mode = hook.stat().st_mode
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    raise UnknownArtifacts(f"Could not classify Limine boot hook {hook}.") from error
+                if stat.S_ISREG(mode) and mode & 0o111:
+                    active.add(hook)
+            if path not in active or not os.access(path, os.X_OK, effective_ids=True):
+                raise UnknownArtifacts(f"The required Limine hook is disabled: {path}")
+            for hook in active - {path}:
+                pinned = allowed.get(str(hook))
+                if pinned is None or hook.resolve(strict=True) != Path(pinned[0]):
+                    raise UnknownArtifacts(f"The stock profile does not support boot hook {hook}.")
+                programs[pinned[0]] = pinned[1]
+    for name, checksum in programs.items():
+        path = Path(name)
+        try:
+            status = path.lstat()
+            if (not stat.S_ISREG(status.st_mode) or status.st_uid != 0 or status.st_mode & 0o022
+                    or digest(path, "stock profile program") != checksum):
+                raise UnknownArtifacts(f"The stock profile program has changed: {name}")
+        except (OSError, InvalidArtifacts) as error:
+            raise UnknownArtifacts(f"The stock profile program is unavailable: {name}") from error
 
 
 def configure_pilot(enable):
-    if module_dir != PILOT_LIBRARY or DB_LOCK.exists():
+    if module_dir != PILOT_LIBRARY or pacman_lock_present(DB_LOCK):
         raise UnknownArtifacts("Pilot activation needs the installed package outside a transaction.")
     files = [(path, (PILOT_LIBRARY / "integration" / path.name).read_bytes(), mode)
              for path, mode in ((PILOT_HOOK, 0o644), (PILOT_HELPER, 0o755))]
@@ -624,9 +809,15 @@ def main(args):
             complete()
         elif len(args) == 3 and args[0] == "built":
             built(args[1], args[2])
-        elif len(args) == 2 and args[0] == "deployment-prepare":
+        elif not POST_HOOK_STATUS and len(args) == 2 and args[0] == "deployment-prepare":
             prepare_deployment(int(args[1]))
-        elif len(args) == 3 and args[0] == "deployment-complete":
+        elif POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-prepare":
+            prepare_deployment(int(args[1]), int(args[2]))
+        elif POST_HOOK_STATUS and len(args) == 5 and args[0] == "deployment-report":
+            register_build_report(int(args[1]), int(args[2]), args[3], args[4])
+        elif POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-complete":
+            complete_deployment(int(args[1]), pid=int(args[2]))
+        elif not POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-complete":
             complete_deployment(int(args[1]), args[2])
         elif args != ["verify-guest"]:
             raise UnknownArtifacts("Unsupported guest deployment command.")

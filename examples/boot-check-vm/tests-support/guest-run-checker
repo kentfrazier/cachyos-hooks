@@ -7,8 +7,14 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 mode=${1:-overlay}
 [[ $# -le 1 ]] || fail 'Choose one checker mode.'
 case $mode in
-    overlay|package|systemd-dropins|mkinitcpio-report|mkinitcpio-config-report|mkinitcpio-hooks-report|mkinitcpio-stock-report) ;;
+    overlay|package|systemd-dropins|mkinitcpio-report|mkinitcpio-config-report|mkinitcpio-hooks-report|mkinitcpio-stock-report|mkinitcpio-post-hook-report) ;;
     *) fail "Unknown checker mode: $mode." ;;
+esac
+stock_profile=false
+post_hook_status=false
+case $mode in
+    mkinitcpio-stock-report) stock_profile=true ;;
+    mkinitcpio-post-hook-report) stock_profile=true; post_hook_status=true ;;
 esac
 
 [[ $EUID == 0 && $(cat /sys/class/dmi/id/product_serial) == BOOT-INTEGRITY-VM &&
@@ -19,8 +25,8 @@ esac
 media=$(cd -- "$(dirname -- "$0")" && pwd -P)
 [[ $(findmnt -nro LABEL,FSTYPE -M "$media") == 'BOOT_CHECK_TEST iso9660' ]] ||
     fail 'Run from the mounted integration ISO.'
-if [[ $mode == mkinitcpio-stock-report ]]; then
-    grep -Fqx 'mkinitcpio-report-profile mkinitcpio-stock-report' "$media/revisions" ||
+if $stock_profile; then
+    grep -Fqx "mkinitcpio-report-profile $mode" "$media/revisions" ||
         fail 'Mount the pinned stock profile integration ISO.'
 fi
 
@@ -43,6 +49,8 @@ explicit_config_build=
 omitted="$workspace/omitted-installer"
 saved_marker="$workspace/pilot-marker.hook"
 input_alias=
+extra_post_hook=
+ticket_loss_hook=
 created_fsck_config=false
 fsck_config=/etc/e2fsck.conf
 dropin_dir=/etc/systemd/system/systemd-fsck@.service.d
@@ -66,6 +74,8 @@ cleanup() {
     if $created_config_dir; then rmdir -- "$config_dir"; fi
     if [[ -n $explicit_config_build ]]; then rm -rf -- "$explicit_config_build"; fi
     if [[ -n $input_alias ]]; then rm -f -- "$input_alias"; fi
+    if [[ -n $extra_post_hook ]]; then rm -f -- "$extra_post_hook"; fi
+    if [[ -n $ticket_loss_hook ]]; then rm -f -- "$ticket_loss_hook"; fi
     if $created_fsck_config; then rm -- "$fsck_config"; fi
     if [[ -f $saved_marker ]]; then mv -- "$saved_marker" "$marker"; fi
     if $created_dropin; then
@@ -197,14 +207,24 @@ assert_blocked() {
     if grep -Eq 'Reboot is recommended|Would you like to reboot now|TEST SYSTEMCTL|VM freshness: reused verified image' "$log"; then
         fail "Unexpected positive verification or reboot advice in $1."
     fi
+    if $post_hook_status && grep -Fq 'error: command failed to execute correctly' "$log"; then
+        fail "Deferred verification unexpectedly failed a pacman hook in $1."
+    fi
+}
+
+run_manual_rebuild() {
+    local scenario=$1 log="$logs/$1.log" status=0
+    shift
+    printf '\nVM CHECKER CASE %s\n' "$scenario"
+    "$@" /usr/bin/limine-mkinitcpio >"$log" 2>&1 || status=$?
+    cat -- "$log"
+    printf 'VM LIMINE EXIT %s\n' "$status"
+    return "$status"
 }
 
 manual_rebuild() {
-    local scenario=$1 log="$logs/$1.log" status=0
-    printf '\nVM CHECKER CASE %s\n' "$scenario"
-    /usr/bin/limine-mkinitcpio >"$log" 2>&1 || status=$?
-    cat -- "$log"
-    [[ $status -eq 0 ]] || fail "Manual rebuild failed in $scenario."
+    local scenario=$1 log="$logs/$1.log"
+    run_manual_rebuild "$scenario" || fail "Manual rebuild failed in $scenario."
     grep -Fqx 'VM freshness: verified both published images after a manual rebuild' "$log"
     assert_state manual complete valid 0
     printf 'PASS %s: full manual rebuild verified both kernels\n' "$scenario"
@@ -234,13 +254,16 @@ grep -Fqx 'TEST SYSTEMCTL reboot' "$logs/lts-only.log"
 assert_state alpm complete valid 0
 printf '%s\n' 'PASS lts-only: one rebuild, unchanged standard images and both reboot advisories'
 
-if [[ $mode == mkinitcpio-stock-report ]]; then
-    /usr/bin/python3 - <<'PY'
+if $stock_profile; then
+    expected_producer=boot-integrity-vm-mkinitcpio-stock-inputs-v1
+    if $post_hook_status; then expected_producer=boot-integrity-vm-mkinitcpio-post-hooks-v1; fi
+    /usr/bin/python3 - "$expected_producer" <<'PY'
 import json
 from pathlib import Path
+import sys
 
 receipt = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
-if receipt.get("producer") != "boot-integrity-vm-mkinitcpio-stock-inputs-v1":
+if receipt.get("producer") != sys.argv[1]:
     raise SystemExit("The upgrade did not exercise the stock input checker.")
 for package, report in receipt["systemd_reports"].items():
     if not isinstance(report["firmware"], list) or not any(
@@ -279,13 +302,13 @@ manual_rebuild recover-omission
 b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/standard-kernel.before-config"
 cp -p -- "$generator_config" "$saved_config"
 printf '\nCOMPRESSION=gzip\n' >>"$generator_config"
-if [[ $mode == mkinitcpio-config-report || $mode == mkinitcpio-stock-report ]]; then
+if [[ $mode == mkinitcpio-config-report ]] || $stock_profile; then
     assert_state manual complete unknown 2
 fi
 run_upgrade changed-shared-input
 assert_lts_only changed-shared-input
 grep -Fq 'Creating gzip-compressed initcpio image:' "$logs/changed-shared-input.log"
-if [[ $mode == mkinitcpio-config-report || $mode == mkinitcpio-stock-report ]]; then
+if [[ $mode == mkinitcpio-config-report ]] || $stock_profile; then
     grep -Fq 'mkinitcpio input report for linux-cachyos no longer matches: Mkinitcpio configuration' \
         "$logs/changed-shared-input.log"
 else
@@ -307,15 +330,20 @@ assert_lts_only unverified-build-input
 grep -Fq 'Initcpio image generation successful' "$logs/unverified-build-input.log"
 grep -Fqx 'VM freshness: could not capture build inputs before building.' \
     "$logs/unverified-build-input.log"
-grep -Fqx 'Boot check: The guest build inputs were unavailable before deployment.' \
-    "$logs/unverified-build-input.log"
+if $post_hook_status; then
+    grep -Fqx 'Boot check: No mkinitcpio builds were recorded for this installer.' \
+        "$logs/unverified-build-input.log"
+else
+    grep -Fqx 'Boot check: The guest build inputs were unavailable before deployment.' \
+        "$logs/unverified-build-input.log"
+fi
 assert_blocked unverified-build-input
 printf '%s\n' 'PASS unverified-build-input: LTS still rebuilt and verification stayed pending'
 rm -- "$input_alias"
 input_alias=
 manual_rebuild recover-unverified-input
 
-if [[ $mode == mkinitcpio-stock-report ]]; then
+if $stock_profile; then
     [[ ! -e $fsck_config && ! -L $fsck_config ]] || fail "The baseline already has $fsck_config."
     lts_image="$tree/linux-cachyos-lts/initramfs"
     pacman -Q >"$logs/stock-fsck-input.packages"
@@ -359,7 +387,90 @@ PY
     assert_blocked stock-missing-report
     printf '%s\n' 'PASS stock-missing-report: a rebuilt image alone could not restore verification'
     manual_rebuild recover-stock-missing-report
-    printf '%s\n' 'STOCK INPUT PROFILE PASS'
+    if $post_hook_status; then
+        # Keep the pending hook installed so both advisory consumers stay opted in.
+        loss_hook=/etc/pacman.d/hooks/89-boot-checker-test-ticket-loss.hook
+        [[ ! -e $loss_hook && ! -L $loss_hook ]] || fail 'The ticket loss hook already exists.'
+        ticket_loss_hook=$loss_hook
+        cat >"$ticket_loss_hook" <<'HOOK'
+[Trigger]
+Type = Package
+Operation = Upgrade
+Target = linux-cachyos-lts
+
+[Action]
+Description = Discard boot checker transaction ticket for VM test
+When = PostTransaction
+Exec = /usr/bin/rm -- /run/boot-integrity-freshness/ticket.json /etc/pacman.d/hooks/89-boot-checker-test-ticket-loss.hook
+HOOK
+        run_upgrade missing-pacman-ticket
+        [[ ! -e $ticket_loss_hook && ! -L $ticket_loss_hook && -f $marker ]]
+        ticket_loss_hook=
+        grep -Fq 'Discard boot checker transaction ticket for VM test' "$logs/missing-pacman-ticket.log"
+        assert_lts_only missing-pacman-ticket
+        grep -Fqx 'VM freshness: marked ALPM deployment pending without confirmed pacman records' \
+            "$logs/missing-pacman-ticket.log"
+        grep -Fq 'Could not confirm the pacman pending record.' "$logs/missing-pacman-ticket.log"
+        grep -Fq 'Initcpio image generation successful' "$logs/missing-pacman-ticket.log"
+        assert_blocked missing-pacman-ticket
+        printf '%s\n' 'PASS missing-pacman-ticket: LTS rebuilt and both advisories stayed blocked'
+        manual_rebuild recover-missing-pacman-ticket
+
+        warning_hook=/etc/boot/hooks/post.d/90-boot-checker-test-warning
+        [[ ! -e $warning_hook && ! -L $warning_hook ]] || fail 'The test warning hook already exists.'
+        extra_post_hook=$warning_hook
+        cat >"$extra_post_hook" <<'SH'
+#!/usr/bin/env bash
+[[ ${HOOK_CALLER:-} == limine-mkinitcpio-install ]] || exit 0
+printf 'VM warning hook received install status %s\n' "${KERNEL_INSTALL_STATUS:-unset}"
+exit 42
+SH
+        chmod 755 -- "$extra_post_hook"
+        run_upgrade stock-post-hook-warning
+        assert_lts_only stock-post-hook-warning
+        grep -Fqx 'VM warning hook received install status success' "$logs/stock-post-hook-warning.log"
+        grep -Fq 'The stock profile does not support boot hook' "$logs/stock-post-hook-warning.log"
+        assert_blocked stock-post-hook-warning
+        rm -- "$extra_post_hook"
+        extra_post_hook=
+        printf '%s\n' 'PASS stock-post-hook-warning: install success did not complete an unsupported hook sequence'
+        manual_rebuild recover-stock-post-hook-warning
+
+        removal_queue=/var/lib/limine/removed_kernels.list
+        [[ ! -e $removal_queue && ! -L $removal_queue ]] || fail 'The removal queue already exists.'
+        # A still-installed kernel exercises real queue cleanup without removing its entry.
+        printf '%s\n' linux-cachyos-lts >"$removal_queue"
+        run_manual_rebuild queued-removal
+        grep -Fq 'Limine kernel removal cleanup is still queued.' "$logs/queued-removal.log"
+        grep -Fq 'Clean up kernel entries if they are unused.' "$logs/queued-removal.log"
+        [[ ! -e $removal_queue && ! -L $removal_queue ]]
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS queued-removal: Limine cleared the queue while verification stayed pending'
+        manual_rebuild recover-queued-removal
+
+        installer_status=0
+        run_manual_rebuild failed-installer env BOOT_TEST_FAIL_MKINITCPIO=1 || installer_status=$?
+        [[ $installer_status -eq 1 ]] || fail "Unexpected failed installer status: $installer_status."
+        grep -Fqx 'VM freshness: marked manual deployment pending' "$logs/failed-installer.log"
+        grep -Fqx 'VM test: injected generator failure after report registration' "$logs/failed-installer.log"
+        grep -Fq 'Limine did not report a successful kernel installation.' "$logs/failed-installer.log"
+        grep -Fq 'Boot entries may be unusable. Do not reboot before repairing them.' "$logs/failed-installer.log"
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS failed-installer: Limine reported its own failure and verification stayed pending'
+        manual_rebuild recover-failed-installer
+
+        run_manual_rebuild unsupported-fallback env MKINITCPIO_FALLBACK=linux-cachyos-lts
+        grep -Fq 'Building fallback initramfs for linux-cachyos-lts' "$logs/unsupported-fallback.log"
+        grep -Fq 'Unsupported stock initramfs build.' "$logs/unsupported-fallback.log"
+        grep -Fq 'The installer generated a fallback initramfs.' "$logs/unsupported-fallback.log"
+        [[ -s $tree/linux-cachyos-lts/initramfs-fallback ]]
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS unsupported-fallback: Limine deployed the fallback image while verification stayed pending'
+        manual_rebuild recover-unsupported-fallback
+        printf '%s\n' 'POST HOOK CHECKER PROFILE PASS'
+    else
+        printf '%s\n' 'STOCK INPUT PROFILE PASS'
+    fi
     exit 0
 fi
 
