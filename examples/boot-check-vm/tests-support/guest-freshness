@@ -381,8 +381,20 @@ def complete():
 
 def installer_identity(fd, pid=None):
     lock = check_inherited_boot_lock(fd)
+    parent = os.getppid()
     if pid is None:
-        pid = os.getppid()
+        pid = parent
+    else:
+        # The pinned installer calls the adapters directly. Bash may add a
+        # subprocess for the generator wrapper's command substitution.
+        for _ in range(4):
+            if parent <= 1:
+                raise UnknownArtifacts("The installer PID is not an ancestor of the checker.")
+            if parent == pid:
+                break
+            parent, _ = _parent_and_start(Path("/proc") / str(parent))
+        else:
+            raise UnknownArtifacts("The installer PID is not an ancestor of the checker.")
     directory = Path("/proc") / str(pid)
     _, start = _parent_and_start(directory)
     if (not os.path.samestat((directory / "fd" / str(fd)).stat(), lock)
@@ -401,8 +413,19 @@ def prepare_deployment(fd, pid=None):
             return
     source = "alpm" if DB_LOCK.exists() else "manual"
     if source == "alpm":
-        generation = active_ticket()["generation"]
-        require_pending(source, generation)
+        try:
+            generation = active_ticket()["generation"]
+            require_pending(source, generation)
+        except (UnknownArtifacts, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            if not POST_HOOK_STATUS:
+                raise
+            # A rebuild can proceed after invalidating the old receipt. It
+            # cannot verify or reuse evidence without the matching ALPM ticket.
+            mark_pending(source)
+            print("VM freshness: marked ALPM deployment pending")
+            print("Boot check: Could not confirm the pacman pending record. "
+                  "Image builds can continue while verification is pending.", file=sys.stderr)
+            return
     else:
         generation = mark_pending(source)
     # A manual rebuild invalidates the old receipt before checking whether
@@ -413,7 +436,8 @@ def prepare_deployment(fd, pid=None):
             subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         if not POST_HOOK_STATUS:
             raise
-        print(f"Boot check: {error} Image builds can continue while verification is pending.",
+        print(f"Boot check: {error}", file=sys.stderr)
+        print("Boot check: Image builds can continue while verification is pending.",
               file=sys.stderr)
 
 
@@ -506,6 +530,14 @@ def post_hook_builds(prepared, actual):
     directory = Path(workspace[0])
     if report_workspace(directory) != workspace:
         raise UnknownArtifacts("The installer report workspace changed before completion.")
+    # Limine keeps this file until the installer exits. The registration
+    # refusal may not have been saved if the checker or its state write failed.
+    try:
+        (directory / "initramfs-fallback").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise UnknownArtifacts("The installer generated a fallback initramfs.")
     images = {package: image for package, image in actual.items() if image[0] in releases}
     if len(images) != len(releases):
         raise UnknownArtifacts("The build reports include an unknown kernel release.")
@@ -553,7 +585,8 @@ def complete_deployment(fd, manifest=None, *, pid=None):
         if os.environ.get("KERNEL_INSTALL_STATUS") != "success":
             raise UnknownArtifacts("Limine did not report a successful kernel installation.")
         if os.path.lexists(REMOVAL_QUEUE):
-            raise UnknownArtifacts("Limine kernel removal cleanup is still queued.")
+            raise UnknownArtifacts("Limine kernel removal cleanup is still queued. "
+                                   "Rebuild after Limine finishes cleanup to verify the deployment.")
         # Only the report binds the fresh build to the deployed initramfs.
         if not SYSTEMD_REPORTS:
             raise UnknownArtifacts("This profile requires native mkinitcpio reports.")
@@ -570,13 +603,15 @@ def complete_deployment(fd, manifest=None, *, pid=None):
         if source == "alpm" and ticket["generation"] != generation:
             raise UnknownArtifacts("The prepared deployment is from an earlier package transaction.")
         require_pending(source, generation)
-        if prepared["build_inputs"] is None:
-            raise UnknownArtifacts("The guest build inputs were unavailable before deployment.")
         actual = {kernel.package: (kernel.release, kernel.kernel_digest, kernel.initramfs_digest)
                   for kernel in kernels}
         if POST_HOOK_STATUS:
             directory, images = post_hook_builds(prepared, actual)
-        else:
+        if prepared["build_inputs"] is None:
+            message = ("Build preparation was unavailable or invalidated during this run." if POST_HOOK_STATUS
+                       else "The guest build inputs were unavailable before deployment.")
+            raise UnknownArtifacts(message)
+        if not POST_HOOK_STATUS:
             directory, images = Path(manifest).parent, read_manifest(manifest)
         versions = command("/usr/bin/pacman", "-Q")
         inputs = build_inputs(versions, {kernel.package: kernel.release for kernel in kernels})

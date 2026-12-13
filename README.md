@@ -90,9 +90,12 @@ boot layout, disable its integration in reverse activation order.
    package-managed copy in `/usr/share/libalpm/hooks/`, create a same-name
    symlink to `/dev/null` in `/etc/pacman.d/hooks/`.
 
-The Limine integration expects the pending record from the pacman hook during
-package transactions. When re-enabling the integration, verify a full rebuild
-before relying on reboot advice.
+In the VM example, if the pacman transaction record is missing, the checker
+writes a fresh pending record before building and leaves verification pending.
+The example advisory consumers use the installed pacman hook to detect
+whether verification is enabled. If the hook stays disabled throughout an
+update, they use their usual reboot advice. When re-enabling the integration,
+verify a full rebuild before relying on reboot advice.
 
 With Snapper, this example sorts ahead of the snapshot and boot-lock wait
 hooks. Leave the example inactive on that layout until the provider

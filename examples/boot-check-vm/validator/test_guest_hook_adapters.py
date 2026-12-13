@@ -50,6 +50,10 @@ printf 'report %s\n' "$MKINITCPIO_SYSTEMD_INPUT_REPORT" >> "$CALLS"
         result = subprocess.run([hook], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(self.calls.read_text(), f"checker deployment-prepare 200 {os.getpid()}\n")
+        result = subprocess.run([hook], env=self.env | {"CHECKER_STATUS": "2"},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 100)
+        self.assertIn("Could not establish pending verification", result.stderr)
         self.checker.unlink()
         result = subprocess.run([hook], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 100)
@@ -88,3 +92,13 @@ printf 'report %s\n' "$MKINITCPIO_SYSTEMD_INPUT_REPORT" >> "$CALLS"
                 expected += ["generator " + " ".join(args), "report " + report]
                 self.assertEqual(self.calls.read_text().splitlines(), expected)
                 self.calls.unlink()
+
+    def test_generator_failure_fixture_runs_only_after_report_registration(self):
+        wrapper = self.adapter("guest-mkinitcpio-with-report", "mkinitcpio")
+        args = ["--kernel", "release", "--no-cmdline", "--generate", "/tmp/installer/initramfs"]
+        result = subprocess.run([wrapper, *args], env=self.env | {"BOOT_TEST_FAIL_MKINITCPIO": "1"},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 42)
+        self.assertIn("injected generator failure after report registration", result.stderr)
+        self.assertEqual(self.calls.read_text(),
+                         f"checker deployment-report 200 {os.getpid()} release {args[4]}\n")

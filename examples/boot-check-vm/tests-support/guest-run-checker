@@ -50,7 +50,7 @@ omitted="$workspace/omitted-installer"
 saved_marker="$workspace/pilot-marker.hook"
 input_alias=
 extra_post_hook=
-failed_generator=
+ticket_loss_hook=
 created_fsck_config=false
 fsck_config=/etc/e2fsck.conf
 dropin_dir=/etc/systemd/system/systemd-fsck@.service.d
@@ -68,7 +68,6 @@ restore_generator_config() {
 }
 
 cleanup() {
-    if [[ -n $failed_generator ]]; then umount -- "$failed_generator"; fi
     if declare -F cleanup_mkinitcpio_hook_tests >/dev/null; then cleanup_mkinitcpio_hook_tests; fi
     restore_generator_config
     if $created_config_dropins; then rm -f -- "$config_first" "$config_last"; fi
@@ -76,6 +75,7 @@ cleanup() {
     if [[ -n $explicit_config_build ]]; then rm -rf -- "$explicit_config_build"; fi
     if [[ -n $input_alias ]]; then rm -f -- "$input_alias"; fi
     if [[ -n $extra_post_hook ]]; then rm -f -- "$extra_post_hook"; fi
+    if [[ -n $ticket_loss_hook ]]; then rm -f -- "$ticket_loss_hook"; fi
     if $created_fsck_config; then rm -- "$fsck_config"; fi
     if [[ -f $saved_marker ]]; then mv -- "$saved_marker" "$marker"; fi
     if $created_dropin; then
@@ -330,8 +330,13 @@ assert_lts_only unverified-build-input
 grep -Fq 'Initcpio image generation successful' "$logs/unverified-build-input.log"
 grep -Fqx 'VM freshness: could not capture build inputs before building.' \
     "$logs/unverified-build-input.log"
-grep -Fqx 'Boot check: The guest build inputs were unavailable before deployment.' \
-    "$logs/unverified-build-input.log"
+if $post_hook_status; then
+    grep -Fqx 'Boot check: No mkinitcpio builds were recorded for this installer.' \
+        "$logs/unverified-build-input.log"
+else
+    grep -Fqx 'Boot check: The guest build inputs were unavailable before deployment.' \
+        "$logs/unverified-build-input.log"
+fi
 assert_blocked unverified-build-input
 printf '%s\n' 'PASS unverified-build-input: LTS still rebuilt and verification stayed pending'
 rm -- "$input_alias"
@@ -383,6 +388,32 @@ PY
     printf '%s\n' 'PASS stock-missing-report: a rebuilt image alone could not restore verification'
     manual_rebuild recover-stock-missing-report
     if $post_hook_status; then
+        # Keep the pending hook installed so both advisory consumers stay opted in.
+        loss_hook=/etc/pacman.d/hooks/89-boot-checker-test-ticket-loss.hook
+        [[ ! -e $loss_hook && ! -L $loss_hook ]] || fail 'The ticket loss hook already exists.'
+        ticket_loss_hook=$loss_hook
+        cat >"$ticket_loss_hook" <<'HOOK'
+[Trigger]
+Type = Package
+Operation = Upgrade
+Target = linux-cachyos-lts
+
+[Action]
+Description = Discard boot checker transaction ticket for VM test
+When = PostTransaction
+Exec = /usr/bin/rm -- /run/boot-integrity-freshness/ticket.json /etc/pacman.d/hooks/89-boot-checker-test-ticket-loss.hook
+HOOK
+        run_upgrade missing-pacman-ticket
+        [[ ! -e $ticket_loss_hook && ! -L $ticket_loss_hook && -f $marker ]]
+        ticket_loss_hook=
+        grep -Fq 'Discard boot checker transaction ticket for VM test' "$logs/missing-pacman-ticket.log"
+        assert_lts_only missing-pacman-ticket
+        grep -Fq 'Could not confirm the pacman pending record.' "$logs/missing-pacman-ticket.log"
+        grep -Fq 'Initcpio image generation successful' "$logs/missing-pacman-ticket.log"
+        assert_blocked missing-pacman-ticket
+        printf '%s\n' 'PASS missing-pacman-ticket: LTS rebuilt and both advisories stayed blocked'
+        manual_rebuild recover-missing-pacman-ticket
+
         warning_hook=/etc/boot/hooks/post.d/90-boot-checker-test-warning
         [[ ! -e $warning_hook && ! -L $warning_hook ]] || fail 'The test warning hook already exists.'
         extra_post_hook=$warning_hook
@@ -415,18 +446,11 @@ SH
         printf '%s\n' 'PASS queued-removal: Limine cleared the queue while verification stayed pending'
         manual_rebuild recover-queued-removal
 
-        generator=/usr/local/lib/boot-integrity-test/mkinitcpio
-        fault="$workspace/failed-mkinitcpio"
-        printf '%s\n' '#!/usr/bin/env bash' 'exit 42' >"$fault"
-        chmod 755 -- "$fault"
-        mount --bind "$fault" "$generator"
-        failed_generator=$generator
         installer_status=0
-        run_manual_rebuild failed-installer || installer_status=$?
-        umount -- "$failed_generator"
-        failed_generator=
-        rm -- "$fault"
+        run_manual_rebuild failed-installer env BOOT_TEST_FAIL_MKINITCPIO=1 || installer_status=$?
         [[ $installer_status -eq 1 ]] || fail "Unexpected failed installer status: $installer_status."
+        grep -Fqx 'VM freshness: marked manual deployment pending' "$logs/failed-installer.log"
+        grep -Fqx 'VM test: injected generator failure after report registration' "$logs/failed-installer.log"
         grep -Fq 'Limine did not report a successful kernel installation.' "$logs/failed-installer.log"
         grep -Fq 'Boot entries may be unusable. Do not reboot before repairing them.' "$logs/failed-installer.log"
         assert_state manual pending unknown 2
@@ -436,6 +460,7 @@ SH
         run_manual_rebuild unsupported-fallback env MKINITCPIO_FALLBACK=linux-cachyos-lts
         grep -Fq 'Building fallback initramfs for linux-cachyos-lts' "$logs/unsupported-fallback.log"
         grep -Fq 'Unsupported stock initramfs build.' "$logs/unsupported-fallback.log"
+        grep -Fq 'The installer generated a fallback initramfs.' "$logs/unsupported-fallback.log"
         [[ -s $tree/linux-cachyos-lts/initramfs-fallback ]]
         assert_state manual pending unknown 2
         printf '%s\n' 'PASS unsupported-fallback: Limine deployed the fallback image while verification stayed pending'

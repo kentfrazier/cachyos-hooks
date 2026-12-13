@@ -151,6 +151,23 @@ class GuestRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(UnknownArtifacts, "Unexpected Limine report workspace"):
             report_workspace(directory / "other")
 
+    def test_installer_identity_requires_an_ancestor_even_with_the_same_lock_inode(self):
+        identify = self.helper["installer_identity"]
+        parent, installer, sibling, fd = 301, 300, 302, 200
+        processes = {str(parent): (installer, 22), str(installer): (1, 11), str(sibling): (installer, 33)}
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "boot-partition.lock"
+            path.touch()
+            lock = path.stat()
+        with (patch.dict(identify.__globals__, {
+            "check_inherited_boot_lock": Mock(return_value=lock),
+            "_parent_and_start": lambda path: processes[path.name],
+        }), patch("os.getppid", return_value=parent), patch.object(Path, "stat", return_value=lock)):
+            self.assertEqual(identify(fd, installer), [installer, 11, fd, lock.st_dev, lock.st_ino])
+            self.assertEqual(identify(fd), [parent, 22, fd, lock.st_dev, lock.st_ino])
+            with self.assertRaisesRegex(UnknownArtifacts, "not an ancestor"):
+                identify(fd, sibling)
+
     def test_prepare_stops_only_when_it_cannot_establish_pending(self):
         main = self.helper["main"]
         attempt = Mock()
@@ -179,6 +196,43 @@ class GuestRecordTests(unittest.TestCase):
             self.assertEqual(main(["deployment-prepare", "200"]), 2)
             self.assertEqual(main(["deployment-prepare", "200", "not-a-pid"]), 2)
             attempt.mark_pending.assert_not_called()
+
+    def test_unknown_alpm_generation_can_build_only_after_writing_a_fresh_pending_pair(self):
+        main = self.helper["main"]
+        with TemporaryDirectory() as scratch:
+            lock = Path(scratch) / "db.lck"
+            lock.touch()
+            pending, record = Mock(), Mock()
+            with (patch.dict(main.__globals__, {
+                "POST_HOOK_STATUS": True, "STOCK_REPORTS": False,
+                "require_guest": Mock(), "DB_LOCK": lock,
+                "installer_identity": Mock(return_value="installer"),
+                "mark_pending": pending, "record_preparation": record,
+            }), patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO) as errors):
+                for bad_ticket, bad_pair in (
+                    (FileNotFoundError("no ticket"), None),
+                    (UnknownArtifacts("wrong transaction"), None),
+                    (None, UnknownArtifacts("pending pair does not match")),
+                ):
+                    with self.subTest(ticket=bad_ticket, pending=bad_pair), patch.dict(main.__globals__, {
+                        "active_ticket": Mock(return_value={"generation": "earlier"}, side_effect=bad_ticket),
+                        "require_pending": Mock(side_effect=bad_pair),
+                    }):
+                        pending.reset_mock()
+                        self.assertEqual(main(["deployment-prepare", "200", "100"]), 0)
+                        pending.assert_called_once_with("alpm")
+                        record.assert_not_called()
+                        self.assertTrue(errors.getvalue().endswith(
+                            "Could not confirm the pacman pending record. "
+                            "Image builds can continue while verification is pending.\n"))
+                        pending.side_effect = OSError("pending write failed")
+                        self.assertEqual(main(["deployment-prepare", "200", "100"]), 2)
+                        record.assert_not_called()
+                        pending.side_effect = None
+                        pending.reset_mock()
+                        with patch.dict(main.__globals__, {"POST_HOOK_STATUS": False}):
+                            self.assertEqual(main(["deployment-prepare", "200"]), 2)
+                        pending.assert_not_called()
 
     def test_completion_requires_success_and_a_drained_removal_queue(self):
         main = self.helper["main"]
@@ -213,15 +267,14 @@ class GuestRecordTests(unittest.TestCase):
                     self.assertIn("Unsupported final hook", errors.getvalue())
                 write.assert_not_called()
 
-    def test_completion_syncs_before_recording_a_reported_build(self):
+    def test_completion_checks_for_fallback_after_failed_invalidation_and_syncs_before_writing(self):
         main = self.helper["main"]
         inputs = {"configuration": "unchanged"}
-        prepared = {"source": "manual", "installer": "installer", "generation": "generation",
-                    "build_inputs": inputs}
-        image = ("lts", "kernel-hash", "initramfs-hash")
-        kernel = SimpleNamespace(package="linux-cachyos-lts", release=image[0],
-                                 kernel_digest=image[1], initramfs_digest=image[2])
-        builds = {kernel.package: image}
+        builds = {f"linux-{release}": (release, f"{release}-kernel", f"{release}-image")
+                  for release in ("lts", "standard")}
+        kernels = [SimpleNamespace(package=package, release=release,
+                                   kernel_digest=kernel, initramfs_digest=image)
+                   for package, (release, kernel, image) in builds.items()]
         report = Mock(return_value={"report": "verified"})
         receipt = {"receipt": "verified"}
         calls = Mock()
@@ -231,19 +284,38 @@ class GuestRecordTests(unittest.TestCase):
                 return "versions"
             return calls.sync(*args)
 
-        with (TemporaryDirectory() as scratch, patch.dict(main.__globals__, {
+        scratch = self.enterContext(TemporaryDirectory())
+        workspace = [scratch, 1, 2]
+        prepared = {"source": "manual", "installer": "installer", "generation": "generation",
+                    "build_inputs": inputs, "report_workspace": workspace,
+                    "reported_releases": [kernel.release for kernel in kernels]}
+        with (patch.dict(main.__globals__, {
             "POST_HOOK_STATUS": True, "STOCK_REPORTS": True, "SYSTEMD_REPORTS": True, "REUSE": True,
             "REMOVAL_QUEUE": Path(scratch) / "remove-list", "require_guest": Mock(),
             "require_pending": Mock(), "require_pilot_integration": Mock(),
-            "read_record": lambda _: (prepared, b""), "installer_identity": lambda *_: "installer",
-            "inspect_deployment": lambda *_, **__: nullcontext((None, [kernel], None)),
-            "post_hook_builds": lambda *_: (Path(scratch), builds),
+            "read_record": lambda _: (prepared.copy(), b""), "installer_identity": lambda *_: "installer",
+            "inspect_deployment": lambda *_, **__: nullcontext((None, kernels, None)),
+            "report_workspace": lambda _: workspace,
             "command": run_command, "build_inputs": lambda *_: inputs,
             "systemd_build_evidence": report, "snapshot": Mock(return_value=receipt),
             "kernel_evidence": Mock(return_value={}), "reused_kernels": Mock(return_value=()),
             "write_completion": calls.write_completion,
         }), patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}),
-              patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO)):
+              patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO) as errors):
+            fallback = Path(scratch) / "initramfs-fallback"
+            failed_write = Mock(side_effect=OSError("could not invalidate preparation"))
+            with patch.dict(main.__globals__, {"write_record": failed_write}):
+                self.assertEqual(main(["deployment-report", "200", "100", "lts", str(fallback)]), 2)
+            failed_write.assert_called_once()
+            self.assertEqual(prepared["build_inputs"], inputs)
+            for make_fallback in (fallback.touch, lambda: fallback.symlink_to(Path(scratch) / "missing")):
+                make_fallback()
+                self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+                self.assertTrue(errors.getvalue().endswith("The installer generated a fallback initramfs.\n"))
+                calls.write_completion.assert_not_called()
+                calls.sync.assert_not_called()
+                report.assert_not_called()
+                fallback.unlink()
             calls.sync.side_effect = subprocess.CalledProcessError(1, "sync")
             self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
             calls.write_completion.assert_not_called()
