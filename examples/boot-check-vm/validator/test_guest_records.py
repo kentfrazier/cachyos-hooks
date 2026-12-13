@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from validator import check as live_check
 from validator.artifacts import UnknownArtifacts
 
 
@@ -316,7 +317,7 @@ class GuestRecordTests(unittest.TestCase):
             "REMOVAL_QUEUE": removals, "require_guest": Mock(),
             "require_pending": Mock(), "require_pilot_integration": Mock(),
             "read_record": lambda _: (prepared.copy(), b""), "installer_identity": lambda *_: "installer",
-            "inspect_deployment": lambda *_, **__: nullcontext((None, kernels, None)),
+            "inspect_deployment": lambda *_, **__: nullcontext((None, kernels, None, calls.recheck)),
             "report_workspace": lambda _: workspace,
             "command": run_command, "build_inputs": lambda *_: inputs,
             "systemd_build_evidence": report, "snapshot": Mock(return_value=receipt),
@@ -358,9 +359,91 @@ class GuestRecordTests(unittest.TestCase):
             calls.sync.side_effect = None
             self.assertEqual(main(["deployment-complete", "200", "100"]), 0)
         report.assert_called_with(Path(scratch), builds, builds, None)
-        self.assertEqual([name for name, _, _ in calls.mock_calls], ["sync", "write_completion"])
+        self.assertEqual([name for name, _, _ in calls.mock_calls], ["sync", "recheck", "write_completion"])
         calls.sync.assert_called_once_with("/usr/bin/sync", "-f", "/boot")
         calls.write_completion.assert_called_once_with(receipt, "generation")
+
+    def test_pacman_starting_during_report_replay_defers_both_acceptance_paths(self):
+        main = self.helper["main"]
+        root = Path(self.enterContext(TemporaryDirectory()))
+        db = root / "pacman"
+        (db / "local").mkdir(parents=True)
+        db_lock = db / "db.lck"
+        boot_lock = root / "boot-partition.lock"
+        topology = SimpleNamespace(config=root / "limine.conf", config_blake2b="digest")
+        kernel = SimpleNamespace(package="linux-cachyos-lts", release="lts",
+                                 kernel_digest="kernel", initramfs_digest="initramfs")
+        reports = {kernel.package: {"report": "matches"}}
+        images = {kernel.package: (kernel.release, kernel.kernel_digest, kernel.initramfs_digest)}
+        generation = "a" * 32
+        inputs = {"configuration": "unchanged"}
+        prepared = {"source": "manual", "generation": generation, "installer": "installer",
+                    "build_inputs": inputs}
+        evidence = {"source": "manual", "systemd_reports": reports}
+        receipt = evidence | {"schema": 1, "generation": generation, "state": "complete"}
+        data = self.helper["encode"](receipt)
+        esp = root / "esp-record"
+        records = {self.helper["PREPARED"]: (prepared, b""), self.helper["ROOT_RECORD"]: (receipt, data),
+                   esp: (self.helper["sidecar"](data, generation), b"")}
+        write = Mock()
+        start_pacman = False
+
+        def replay(*_):
+            if start_pacman:
+                db_lock.touch()
+            return reports
+
+        with boot_lock.open("wb") as inherited:
+            identity = os.fstat(inherited.fileno())
+            original_fstat = os.fstat
+
+            def root_boot_lock(fd):
+                info = original_fstat(fd)
+                if os.path.samestat(info, identity):
+                    return SimpleNamespace(st_uid=0, st_mode=info.st_mode,
+                                           st_dev=info.st_dev, st_ino=info.st_ino)
+                return info
+
+            with (patch("os.geteuid", return_value=0), patch("os.fstat", side_effect=root_boot_lock),
+                  patch.object(live_check, "BOOT_PARTITION_LOCK", boot_lock),
+                  patch.object(live_check, "run", return_value=subprocess.CompletedProcess([], 0, str(db))),
+                  patch.object(live_check, "check_inherited_boot_lock"),
+                  patch.object(live_check, "check_artifacts", return_value=[kernel]),
+                  patch.object(live_check, "digest", return_value=topology.config_blake2b),
+                  patch("validator.topology.discover_topology", return_value=topology),
+                  patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}),
+                  patch.dict(main.__globals__, {
+                      "POST_HOOK_STATUS": True, "STOCK_REPORTS": True, "SYSTEMD_REPORTS": True, "REUSE": True,
+                      "REMOVAL_QUEUE": root / "remove-list", "require_guest": Mock(),
+                      "require_pilot_integration": Mock(), "require_pending": Mock(),
+                      "read_record": records.__getitem__, "esp_record": lambda: esp,
+                      "installer_identity": Mock(return_value="installer"),
+                      "post_hook_builds": Mock(return_value=(root, images)),
+                      "command": Mock(return_value="versions"), "build_inputs": Mock(return_value=inputs),
+                      "systemd_build_evidence": replay, "check_systemd_report": replay,
+                      "snapshot": Mock(return_value=evidence), "kernel_evidence": Mock(return_value={}),
+                      "reused_kernels": Mock(return_value=()), "write_completion": write,
+                  })):
+                for args in (["--protocol=1"], ["deployment-complete", str(inherited.fileno()), "100"]):
+                    with self.subTest(command=args[0]):
+                        start_pacman = True
+                        try:
+                            with (patch("sys.stdout", new_callable=StringIO) as output,
+                                  patch("sys.stderr", new_callable=StringIO) as errors):
+                                self.assertEqual(main(args), 2)
+                            self.assertIn("Boot or package state changed during verification.", errors.getvalue())
+                            if args == ["--protocol=1"]:
+                                self.assertEqual(output.getvalue().strip(), "cachyos-boot-check-v1:unknown")
+                            write.assert_not_called()
+                        finally:
+                            db_lock.unlink(missing_ok=True)
+                        start_pacman = False
+                        with patch("sys.stdout", new_callable=StringIO) as output:
+                            self.assertEqual(main(args), 0)
+                        if args == ["--protocol=1"]:
+                            self.assertEqual(output.getvalue().strip(), "cachyos-boot-check-v1:valid")
+                        else:
+                            write.assert_called_once_with(evidence, generation)
 
     def test_active_hook_check_rejects_changes_between_prepare_and_complete(self):
         check = self.helper["require_pilot_integration"]
@@ -395,19 +478,20 @@ class GuestRecordTests(unittest.TestCase):
                 for name, mode in (("browse.disabled", 0o755), (".hidden", 0o755), ("plain", 0o644)):
                     inactive = post_hook.parent / name
                     inactive.touch(mode=mode)
+                (post_hook.parent / "92-dangling").symlink_to(root / "removed-hook")
                 check()
                 unfamiliar = post_hook.parent / "91-new"
                 unfamiliar.touch(mode=0o755)
                 with self.assertRaisesRegex(UnknownArtifacts, "does not support boot hook"):
                     check()
-                original_stat = Path.stat
 
-                def fail_hook_lookup(path, **kwargs):
-                    if path == unfamiliar:
+                def fail_hook_lookup(lookup, path, *args, **kwargs):
+                    if Path(path) == unfamiliar:
                         raise OSError(errno.EIO, "Could not stat hook")
-                    return original_stat(path, **kwargs)
+                    return lookup(path, *args, **kwargs)
 
-                with (patch.object(Path, "stat", fail_hook_lookup),
+                with (patch("os.stat", side_effect=partial(fail_hook_lookup, os.stat)),
+                      patch("os.lstat", side_effect=partial(fail_hook_lookup, os.lstat)),
                       self.assertRaisesRegex(UnknownArtifacts, "Could not classify Limine boot hook")):
                     check()
                 unfamiliar.unlink()

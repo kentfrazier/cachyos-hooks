@@ -108,7 +108,8 @@ class PackageLockInspectionTests(unittest.TestCase):
                     finally:
                         db_lock.unlink(missing_ok=True)
             with check.inspect_deployment(False, inherited_fd=inherited.fileno()) as inspected:
-                self.assertEqual(inspected, (topology, (), None))
+                self.assertEqual(inspected[:3], (topology, (), None))
+                inspected[3]()
 
     def test_dangling_pacman_lock_is_present(self):
         root = Path(self.enterContext(TemporaryDirectory()))

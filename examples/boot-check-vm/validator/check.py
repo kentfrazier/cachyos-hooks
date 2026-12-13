@@ -68,6 +68,7 @@ def check_artifacts(topology, *, allow_module_free=False):
 
 @contextmanager
 def inspect_deployment(pacman_hook, *, exclusive=False, allow_module_free=False, inherited_fd=None):
+    """Inspect the deployment and let callers recheck it before accepting evidence."""
     from validator.topology import discover_topology
 
     if os.geteuid() != 0:
@@ -104,17 +105,21 @@ def inspect_deployment(pacman_hook, *, exclusive=False, allow_module_free=False,
         if digest(topology.config, "Limine") != original:
             raise UnknownArtifacts("Limine config changed during entry discovery.")
         kernels = check_artifacts(topology, allow_module_free=allow_module_free)
-        final = (db_dir / "local").stat()
-        if (digest(topology.config, "Limine") != original
-                or not os.path.samestat(BOOT_PARTITION_LOCK.stat(follow_symlinks=False), identity)
-                or not os.path.samestat(before, final)
-                or before.st_mtime_ns != final.st_mtime_ns
-                or pacman_lock_present(db_lock) != pacman_hook
-                or (pacman_hook and current_alpm_transaction(db_lock) != transaction)):
-            raise UnknownArtifacts("Boot or package state changed during verification.")
-        if inherited_fd is not None:
-            check_inherited_boot_lock(fd)
-        yield topology, kernels, transaction
+
+        def recheck():
+            final = (db_dir / "local").stat()
+            if (digest(topology.config, "Limine") != original
+                    or not os.path.samestat(BOOT_PARTITION_LOCK.stat(follow_symlinks=False), identity)
+                    or not os.path.samestat(before, final)
+                    or before.st_mtime_ns != final.st_mtime_ns
+                    or pacman_lock_present(db_lock) != pacman_hook
+                    or (pacman_hook and current_alpm_transaction(db_lock) != transaction)):
+                raise UnknownArtifacts("Boot or package state changed during verification.")
+            if inherited_fd is not None:
+                check_inherited_boot_lock(fd)
+
+        recheck()
+        yield topology, kernels, transaction, recheck
     finally:
         os.close(fd)
 

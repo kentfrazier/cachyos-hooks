@@ -367,7 +367,8 @@ def write_completion(receipt, generation):
 def complete():
     # This pinned profile has boot-tested initramfs images whose release may
     # appear only in depmod metadata. Its generated image must still match.
-    with inspect_deployment(True, exclusive=True, allow_module_free=True) as (topology, kernels, transaction):
+    with inspect_deployment(True, exclusive=True, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         ticket = active_ticket(transaction)
         generation = ticket["generation"]
         require_pending("alpm", generation)
@@ -375,7 +376,9 @@ def complete():
         if (staged.get("generation") != generation
                 or staged["images"] != {kernel.release: kernel.initramfs_digest for kernel in kernels}):
             raise UnknownArtifacts("Deployed images do not match a complete set of fresh builds.")
-        write_completion(snapshot(topology, kernels), generation)
+        receipt = snapshot(topology, kernels)
+        recheck()
+        write_completion(receipt, generation)
     print("VM freshness: verified both published images in the same ALPM transaction")
 
 
@@ -622,7 +625,8 @@ def complete_deployment(fd, manifest=None, *, pid=None):
         raise UnknownArtifacts("No preparation for this installer and boot partition lock.")
     generation = prepared["generation"]
     with inspect_deployment(source == "alpm", inherited_fd=fd,
-                            exclusive=True, allow_module_free=True) as (topology, kernels, transaction):
+                            exclusive=True, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         ticket = active_ticket(transaction) if source == "alpm" else {}
         if source == "alpm" and ticket["generation"] != generation:
             raise UnknownArtifacts("The prepared deployment is from an earlier package transaction.")
@@ -659,6 +663,7 @@ def complete_deployment(fd, manifest=None, *, pid=None):
             raise UnknownArtifacts("Deployed images do not match a complete set of fresh builds.")
         if POST_HOOK_STATUS:
             command("/usr/bin/sync", "-f", str(BOOT))
+        recheck()
         write_completion(receipt, generation)
     for package in sorted(reused):
         print(f"VM freshness: reused verified image for {package}")
@@ -671,7 +676,8 @@ def complete_deployment(fd, manifest=None, *, pid=None):
 def verify(pacman_hook):
     if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
         require_pilot_integration()
-    with inspect_deployment(pacman_hook, allow_module_free=True) as (topology, kernels, transaction):
+    with inspect_deployment(pacman_hook, allow_module_free=True) as inspection:
+        topology, kernels, transaction, recheck = inspection
         receipt, data = read_record(ROOT_RECORD)
         esp, _ = read_record(esp_record())
         source = receipt.get("source")
@@ -695,6 +701,7 @@ def verify(pacman_hook):
             "schema": 1, "generation": generation, "state": "complete",
         } or esp != sidecar(data, generation)):
             raise UnknownArtifacts("Deployment receipt does not match the current boot state.")
+        recheck()
 
 
 def require_pilot_integration():
@@ -729,6 +736,8 @@ def require_pilot_integration():
                     continue
                 try:
                     mode = hook.stat().st_mode
+                except FileNotFoundError:
+                    continue
                 except OSError as error:
                     raise UnknownArtifacts(f"Could not classify Limine boot hook {hook}.") from error
                 if stat.S_ISREG(mode) and mode & 0o111:

@@ -15,6 +15,11 @@ A manual rebuild creates a new pending pair under the boot lock. It stays
 unverified if a pacman lock is still present. Run a full rebuild after the
 package operation finishes or a stale lock is resolved.
 
+The checker holds the boot lock while it inspects the deployment and replays
+the reports. It checks the pacman lock and installed database again after
+comparing the receipts and before returning a valid result. When recording
+completion, it repeats the check after syncing and before writing the receipts.
+
 If the checker cannot establish pending state, the pre-hook stops the rebuild
 and warns against rebooting. By then, pacman may have replaced the kernel
 modules while the older boot images are still in place. Restore the checker
@@ -63,9 +68,10 @@ python3 -B -m unittest discover -s tests
 (cd examples/boot-check-vm && python3 -B -m unittest discover -s validator)
 ```
 
-The integration run used `guest-run-checker mkinitcpio-post-hook-report`
-from read-only media with the frozen guest and signed packages. All 23
-scenarios passed. The LTS-only upgrade reused the standard kernel’s earlier
+The full integration run at `3adb278` used
+`guest-run-checker mkinitcpio-post-hook-report` from read-only media with the
+frozen guest and signed packages. All 23 scenarios passed. The LTS-only
+upgrade reused the standard kernel’s earlier
 evidence. Missing evidence and an unfamiliar warning hook withheld both
 reboot advisories. When a temporary test hook discarded the pacman ticket
 before Limine ran, LTS rebuilt and both opted-in advisories stayed blocked.
@@ -80,3 +86,9 @@ volatile boot partition lock. It then verified the same deployment.
 Separate fixtures injected I/O errors while inspecting the removal queue,
 pacman lock, boot hooks, and configuration directories. The validator
 suite passed on CPython 3.11 through 3.15.
+
+Six targeted VM cases passed again after the final package-state check was
+added. They covered a full rebuild, an LTS-only upgrade, recovery after a
+missing pacman ticket, and queued removal cleanup. A separate fixture
+started a pacman lock during report replay and withheld both a valid reply
+and a completion write.
