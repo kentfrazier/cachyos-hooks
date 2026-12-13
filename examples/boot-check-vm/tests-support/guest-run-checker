@@ -1,0 +1,601 @@
+#!/usr/bin/env bash
+# Exercise targeted boot verification with real package transactions in the VM.
+set -euo pipefail
+export LC_ALL=C
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+mode=${1:-overlay}
+[[ $# -le 1 ]] || fail 'Choose one checker mode.'
+case $mode in
+    overlay|package|systemd-dropins|mkinitcpio-report|mkinitcpio-config-report|mkinitcpio-hooks-report|mkinitcpio-stock-report) ;;
+    *) fail "Unknown checker mode: $mode." ;;
+esac
+
+[[ $EUID == 0 && $(cat /sys/class/dmi/id/product_serial) == BOOT-INTEGRITY-VM &&
+    $(cat /sys/block/vda/serial) == BOOT-INTEGRITY-DISK &&
+    $(findmnt -nro SOURCE,FSTYPE -M /) == '/dev/vda2 ext4' &&
+    $(findmnt -nro SOURCE,FSTYPE -M /boot) == '/dev/vda1 vfat' ]] ||
+    fail 'Run only in the disposable test guest.'
+media=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $(findmnt -nro LABEL,FSTYPE -M "$media") == 'BOOT_CHECK_TEST iso9660' ]] ||
+    fail 'Run from the mounted integration ISO.'
+if [[ $mode == mkinitcpio-stock-report ]]; then
+    grep -Fqx 'mkinitcpio-report-profile mkinitcpio-stock-report' "$media/revisions" ||
+        fail 'Mount the pinned stock profile integration ISO.'
+fi
+
+logs=/root/boot-checker-results
+baseline=$'linux-cachyos 7.3.7-2\nlinux-cachyos-lts 6.18.66-2'
+upgraded=$'linux-cachyos 7.3.7-2\nlinux-cachyos-lts 6.18.67-1'
+[[ ! -e $logs && ! -L $logs && $(pacman -Q linux-cachyos linux-cachyos-lts) == "$baseline" ]] ||
+    fail 'Start from a fresh overlay of the pinned dual-kernel baseline.'
+
+workspace=$(mktemp -d /run/checker-case.XXXXXXXX)
+packages="$workspace/packages"
+generator_config=/etc/mkinitcpio.conf
+saved_config="$workspace/mkinitcpio.conf"
+config_dir=/etc/mkinitcpio.conf.d
+config_first="$config_dir/2-boot-check-input-audit.conf"
+config_last="$config_dir/10-boot-check-input-audit.conf"
+created_config_dir=false
+created_config_dropins=false
+explicit_config_build=
+omitted="$workspace/omitted-installer"
+saved_marker="$workspace/pilot-marker.hook"
+input_alias=
+created_fsck_config=false
+fsck_config=/etc/e2fsck.conf
+dropin_dir=/etc/systemd/system/systemd-fsck@.service.d
+dropin="$dropin_dir/90-boot-check-input-audit.conf"
+created_dropin=false
+installer=/usr/share/libalpm/scripts/limine-mkinitcpio-install
+updater=/usr/local/lib/boot-integrity-test/guest-run-updater
+mkdir -- "$packages" "$logs"
+
+restore_generator_config() {
+    if [[ -f $saved_config ]]; then
+        cp -p -- "$saved_config" "$generator_config"
+        rm -- "$saved_config"
+    fi
+}
+
+cleanup() {
+    if declare -F cleanup_mkinitcpio_hook_tests >/dev/null; then cleanup_mkinitcpio_hook_tests; fi
+    restore_generator_config
+    if $created_config_dropins; then rm -f -- "$config_first" "$config_last"; fi
+    if $created_config_dir; then rmdir -- "$config_dir"; fi
+    if [[ -n $explicit_config_build ]]; then rm -rf -- "$explicit_config_build"; fi
+    if [[ -n $input_alias ]]; then rm -f -- "$input_alias"; fi
+    if $created_fsck_config; then rm -- "$fsck_config"; fi
+    if [[ -f $saved_marker ]]; then mv -- "$saved_marker" "$marker"; fi
+    if $created_dropin; then
+        rm -f -- "$dropin"
+        rmdir -- "$dropin_dir"
+    fi
+    rm -f -- "$omitted"
+    if [[ -d $workspace/signing ]]; then
+        gpgconf --homedir "$workspace/signing" --kill all
+        rm -r -- "$workspace/signing"
+        rm -f -- "$workspace/test-key.gpg" "$workspace/"*.pkg.tar.*
+    fi
+    if mountpoint -q -- "$packages"; then umount -- "$packages"; fi
+    rmdir -- "$packages" "$workspace"
+}
+trap cleanup EXIT
+
+mount -o ro LABEL=BOOT_INTEGRITY "$packages"
+for component in consumers freshness publication; do
+    bash "$media/guest-install-drafts" "$component"
+done
+
+tree=/boot/$(</etc/machine-id)
+boot_files=(/boot/limine.conf "$tree"/{linux-cachyos,linux-cachyos-lts}/{vmlinuz,initramfs})
+pilot=cachyos-boot-check-pilot
+marker=/etc/pacman.d/hooks/05-cachyos-boot-deployment-pending.hook
+helper=/usr/lib/limine/mkinitcpio-deployment
+
+pilot_archive() {
+    local release=$1 archive archives=("$workspace/$pilot-0.1.0-$1-any.pkg.tar."*)
+    local archives_signed=()
+    for archive in "${archives[@]}"; do
+        if [[ $archive != *.sig && -f $archive ]]; then archives_signed+=("$archive"); fi
+    done
+    [[ ${#archives_signed[@]} -eq 1 ]] || fail "Can't identify pilot package release $release."
+    printf '%s\n' "${archives_signed[0]}"
+}
+
+install_pilot() {
+    local release=$1 archive log="$logs/pilot-package-$1.log"
+    archive=$(pilot_archive "$release")
+    pacman -U --noconfirm "$archive" >"$log" 2>&1
+    cat -- "$log"
+    if grep -Fq 'Mark boot deployment pending' "$log"; then
+        fail 'A checker-only operation started a boot deployment.'
+    fi
+    [[ $(pacman -Q "$pilot") == "$pilot 0.1.0-$release" ]]
+    [[ $(pacman -Qqo /usr/bin/cachyos-boot-check) == "$pilot" ]]
+    pacman -Qkk "$pilot"
+}
+
+if [[ $mode == package ]]; then
+    for path in /usr/bin/cachyos-boot-check "$marker" "$helper"; do
+        [[ ! -e $path && ! -L $path ]] || fail "Unexpected preinstalled path: $path"
+    done
+    mkdir -m700 "$workspace/signing"
+    gpg --batch --homedir "$workspace/signing" --pinentry-mode loopback --passphrase '' \
+        --quick-generate-key 'Boot Checker Pilot VM Fixture <checker@example.invalid>' ed25519 sign 1d
+    fixture_key=$(gpg --batch --homedir "$workspace/signing" --with-colons --fingerprint \
+        --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+    [[ $fixture_key =~ ^[0-9A-F]{40}$ ]]
+    gpg --batch --homedir "$workspace/signing" --export "$fixture_key" >"$workspace/test-key.gpg"
+    pacman-key --add "$workspace/test-key.gpg"
+    pacman-key --lsign-key "$fixture_key"
+    cp -- "$media/checker-packages/"*.pkg.tar.* "$workspace/"
+    for archive in "$workspace/"*.pkg.tar.*; do
+        gpg --batch --homedir "$workspace/signing" --local-user "$fixture_key" \
+            --detach-sign "$archive"
+    done
+
+    b2sum "${boot_files[@]}" >"$logs/pilot-install.before"
+    install_pilot 1
+    [[ ! -e $marker && ! -L $marker && ! -e $helper && ! -L $helper ]]
+    reply_status=0
+    reply=$(/usr/bin/cachyos-boot-check --protocol=1) || reply_status=$?
+    [[ $reply_status -eq 2 && $reply == cachyos-boot-check-v1:unknown ]]
+    b2sum --check "$logs/pilot-install.before"
+    printf '%s\n' 'PASS passive-pilot-install: packaged command, no active hook or helper, boot files unchanged'
+
+    /usr/bin/cachyos-boot-check pilot-enable
+    [[ -f $marker && -x $helper ]]
+fi
+
+assert_state() {
+    local source=$1 state=$2 expected_reply=$3 expected_status=$4 reply status=0
+    /usr/bin/python3 - "$source" "$state" "$tree/.boot-deployment-v1.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+source, state, esp_path = sys.argv[1:]
+root = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
+esp = json.loads(Path(esp_path).read_bytes())
+if root["source"] != source or root["state"] != state or esp["state"] != state:
+    raise SystemExit("Unexpected boot deployment source or state.")
+if root["generation"] != esp["generation"]:
+    raise SystemExit("Root and ESP generation differ.")
+PY
+    reply=$(/usr/bin/cachyos-boot-check --protocol=1) || status=$?
+    [[ $status -eq $expected_status && $reply == "cachyos-boot-check-v1:$expected_reply" ]] ||
+        fail "Unexpected live checker result for $source $state: $status $reply"
+}
+
+run_upgrade() {
+    local scenario=$1 log="$logs/$1.log" status=0
+    shift
+    printf '\nVM CHECKER CASE %s\n' "$scenario"
+    "$@" "$updater" "$packages" lts >"$log" 2>&1 || status=$?
+    cat -- "$log"
+    printf 'VM UPDATER EXIT %s\n' "$status"
+    [[ $status -eq 0 ]] || fail "Unexpected updater exit for $scenario."
+    grep -Fqx 'VM freshness: marked ALPM deployment pending' "$log"
+    [[ $(pacman -Q linux-cachyos linux-cachyos-lts) == "$upgraded" ]] ||
+        fail "Unexpected package versions after $scenario."
+}
+
+assert_lts_only() {
+    local log="$logs/$1.log"
+    [[ $(grep -cF 'Building initramfs for linux-cachyos' "$log") == 1 ]] ||
+        fail "Expected exactly one kernel rebuild in $1."
+    grep -Fq 'Building initramfs for linux-cachyos-lts' "$log"
+}
+
+assert_blocked() {
+    local log="$logs/$1.log"
+    assert_state alpm pending unknown 2
+    grep -Fqx '==> WARNING: Verify the boot configuration before rebooting.' "$log"
+    grep -Fqx 'Boot deployment could not be verified. Check the boot configuration before rebooting.' "$log"
+    if grep -Eq 'Reboot is recommended|Would you like to reboot now|TEST SYSTEMCTL|VM freshness: reused verified image' "$log"; then
+        fail "Unexpected positive verification or reboot advice in $1."
+    fi
+}
+
+manual_rebuild() {
+    local scenario=$1 log="$logs/$1.log" status=0
+    printf '\nVM CHECKER CASE %s\n' "$scenario"
+    /usr/bin/limine-mkinitcpio >"$log" 2>&1 || status=$?
+    cat -- "$log"
+    [[ $status -eq 0 ]] || fail "Manual rebuild failed in $scenario."
+    grep -Fqx 'VM freshness: verified both published images after a manual rebuild' "$log"
+    assert_state manual complete valid 0
+    printf 'PASS %s: full manual rebuild verified both kernels\n' "$scenario"
+}
+
+manual_rebuild seed
+if [[ $mode == package ]]; then
+    b2sum "${boot_files[@]}" /var/lib/limine/boot-deployment-v1.json \
+        "$tree/.boot-deployment-v1.json" >"$logs/pilot-upgrade.before"
+    install_pilot 2
+    b2sum --check "$logs/pilot-upgrade.before"
+    reply_status=0
+    reply=$(/usr/bin/cachyos-boot-check --protocol=1) || reply_status=$?
+    [[ $reply_status -eq 2 && $reply == cachyos-boot-check-v1:unknown ]]
+    printf '%s\n' 'PASS pilot-only-upgrade: package upgraded with active examples and boot records unchanged'
+    manual_rebuild seed-upgraded-pilot
+fi
+b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/standard-kernel.before"
+
+run_upgrade lts-only
+assert_lts_only lts-only
+b2sum --check "$logs/standard-kernel.before"
+grep -Fqx 'VM freshness: reused verified image for linux-cachyos' "$logs/lts-only.log"
+grep -Fqx '==> INFO: Reboot is recommended due to the upgrade of core system package(s).' "$logs/lts-only.log"
+grep -Fqx 'Would you like to reboot now? [y/N]' "$logs/lts-only.log"
+grep -Fqx 'TEST SYSTEMCTL reboot' "$logs/lts-only.log"
+assert_state alpm complete valid 0
+printf '%s\n' 'PASS lts-only: one rebuild, unchanged standard images and both reboot advisories'
+
+if [[ $mode == mkinitcpio-stock-report ]]; then
+    /usr/bin/python3 - <<'PY'
+import json
+from pathlib import Path
+
+receipt = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
+if receipt.get("producer") != "boot-integrity-vm-mkinitcpio-stock-inputs-v1":
+    raise SystemExit("The upgrade did not exercise the stock input checker.")
+for package, report in receipt["systemd_reports"].items():
+    if not isinstance(report["firmware"], list) or not any(
+        row[1].startswith("/usr/lib/modules/") for row in report["sources"]
+    ):
+        raise SystemExit(f"Expected native module and firmware observations for {package}.")
+PY
+fi
+
+if [[ $mode == mkinitcpio-hooks-report ]]; then
+    # shellcheck source=tests-support/guest-run-mkinitcpio-hooks disable=SC1091
+    source "$media/guest-run-mkinitcpio-hooks" "$tree" "$logs"
+    exit 0
+fi
+
+b2sum "${boot_files[@]}" "$installer" >"$logs/same-version.before"
+cat >"$omitted" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+printf '%s\n' 'VM test: installer returned without building or publishing images'
+SH
+chmod 755 -- "$omitted"
+# The substitute exists only in this guest process tree's private mount namespace.
+run_upgrade same-version-omitted unshare --mount --propagation private bash -euc '
+    mount -o bind,ro -- "$1" "$2"
+    shift 2
+    exec "$@"
+' bash "$omitted" "$installer"
+grep -Fqx 'VM test: installer returned without building or publishing images' "$logs/same-version-omitted.log"
+b2sum --check "$logs/same-version.before"
+assert_blocked same-version-omitted
+printf '%s\n' 'PASS same-version-omitted: unchanged boot files and pending verification'
+
+manual_rebuild recover-omission
+b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/standard-kernel.before-config"
+cp -p -- "$generator_config" "$saved_config"
+printf '\nCOMPRESSION=gzip\n' >>"$generator_config"
+if [[ $mode == mkinitcpio-config-report || $mode == mkinitcpio-stock-report ]]; then
+    assert_state manual complete unknown 2
+fi
+run_upgrade changed-shared-input
+assert_lts_only changed-shared-input
+grep -Fq 'Creating gzip-compressed initcpio image:' "$logs/changed-shared-input.log"
+if [[ $mode == mkinitcpio-config-report || $mode == mkinitcpio-stock-report ]]; then
+    grep -Fq 'mkinitcpio input report for linux-cachyos no longer matches: Mkinitcpio configuration' \
+        "$logs/changed-shared-input.log"
+else
+    grep -Fqx 'Boot check: The shared boot inputs changed or could not be verified.' \
+        "$logs/changed-shared-input.log"
+fi
+b2sum --check "$logs/standard-kernel.before-config"
+assert_blocked changed-shared-input
+printf '%s\n' 'PASS changed-shared-input: fresh LTS image and no reuse of the old standard image'
+
+restore_generator_config
+manual_rebuild recover-shared-input
+
+alias_path=/etc/boot/hooks/pre.d/01-boot-checker-test-mask
+ln -s /dev/null "$alias_path"
+input_alias=$alias_path
+run_upgrade unverified-build-input
+assert_lts_only unverified-build-input
+grep -Fq 'Initcpio image generation successful' "$logs/unverified-build-input.log"
+grep -Fqx 'VM freshness: could not capture build inputs before building.' \
+    "$logs/unverified-build-input.log"
+grep -Fqx 'Boot check: The guest build inputs were unavailable before deployment.' \
+    "$logs/unverified-build-input.log"
+assert_blocked unverified-build-input
+printf '%s\n' 'PASS unverified-build-input: LTS still rebuilt and verification stayed pending'
+rm -- "$input_alias"
+input_alias=
+manual_rebuild recover-unverified-input
+
+if [[ $mode == mkinitcpio-stock-report ]]; then
+    [[ ! -e $fsck_config && ! -L $fsck_config ]] || fail "The baseline already has $fsck_config."
+    lts_image="$tree/linux-cachyos-lts/initramfs"
+    pacman -Q >"$logs/stock-fsck-input.packages"
+    b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/stock-fsck-input.before"
+    install -m644 /dev/null "$fsck_config"
+    printf '%s\n' '# Disposable stock input test' >"$fsck_config"
+    created_fsck_config=true
+    assert_state manual complete unknown 2
+    run_upgrade stock-fsck-input
+    assert_lts_only stock-fsck-input
+    assert_blocked stock-fsck-input
+    pacman -Q | cmp -- "$logs/stock-fsck-input.packages" -
+    b2sum --check "$logs/stock-fsck-input.before"
+    /usr/bin/lsinitcpio --cpio --nocolor --list "$lts_image" >"$logs/stock-fsck-input.list"
+    grep -Eq '^/?etc/e2fsck\.conf$' "$logs/stock-fsck-input.list"
+    grep -Fqx 'Boot check: The shared boot inputs changed or could not be verified.' \
+        "$logs/stock-fsck-input.log"
+    manual_rebuild with-stock-fsck-input
+    /usr/bin/python3 - "$fsck_config" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+receipt = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
+row = [str(path), str(path), sha256(path.read_bytes()).hexdigest(), "644"]
+if not all(row in report["sources"] for report in receipt["systemd_reports"].values()):
+    raise SystemExit("The native report did not record the optional fsck input.")
+PY
+    rm -- "$fsck_config"
+    created_fsck_config=false
+    assert_state manual complete unknown 2
+    printf '%s\n' 'PASS stock-fsck-input: optional input appeared in the image and invalidated earlier evidence'
+    manual_rebuild recover-stock-fsck-input
+
+    run_upgrade stock-missing-report env BOOT_TEST_SKIP_SYSTEMD_REPORT=1
+    assert_lts_only stock-missing-report
+    grep -Fq 'Initcpio image generation successful' "$logs/stock-missing-report.log"
+    grep -Fq 'Could not open or read the systemd input report:' "$logs/stock-missing-report.log"
+    assert_blocked stock-missing-report
+    printf '%s\n' 'PASS stock-missing-report: a rebuilt image alone could not restore verification'
+    manual_rebuild recover-stock-missing-report
+    printf '%s\n' 'STOCK INPUT PROFILE PASS'
+    exit 0
+fi
+
+if [[ $mode == systemd-dropins ]]; then
+    [[ ! -e $dropin_dir && ! -L $dropin_dir ]] || fail 'The test systemd drop-in directory already exists.'
+    lts_image="$tree/linux-cachyos-lts/initramfs"
+    bash -o pipefail /usr/bin/lsinitcpio --cpio --nocolor --list "$lts_image" >"$logs/lts-before-dropin.list"
+    if grep -Fq "${dropin#/}" "$logs/lts-before-dropin.list"; then
+        fail 'The test drop-in was already in the initial LTS image.'
+    fi
+    pacman -Q >"$logs/packages.before-dropin"
+    b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/standard-kernel.before-dropin"
+    mkdir -- "$dropin_dir"
+    created_dropin=true
+    printf '%s\n' '[Service]' 'Environment=BOOT_CHECK_INPUT_AUDIT=1' >"$dropin"
+    assert_state manual complete unknown 2
+    run_upgrade changed-systemd-dropin
+    assert_lts_only changed-systemd-dropin
+    grep -Fqx 'Boot check: The shared boot inputs changed or could not be verified.' \
+        "$logs/changed-systemd-dropin.log"
+    bash -o pipefail /usr/bin/lsinitcpio --cpio --nocolor --list "$lts_image" >"$logs/lts-after-dropin.list"
+    grep -F -- "${dropin#/}" "$logs/lts-after-dropin.list"
+    pacman -Q | cmp -- "$logs/packages.before-dropin" -
+    b2sum --check "$logs/standard-kernel.before-dropin"
+    assert_blocked changed-systemd-dropin
+    printf '%s\n' 'PASS changed-systemd-dropin: stock build included the new input and prior evidence was rejected'
+    rm -- "$dropin"
+    rmdir -- "$dropin_dir"
+    created_dropin=false
+    manual_rebuild recover-systemd-dropin
+fi
+
+if [[ $mode == mkinitcpio-*report ]]; then
+    [[ ! -e $dropin_dir && ! -L $dropin_dir ]] || fail 'The test systemd drop-in directory already exists.'
+    lts_image="$tree/linux-cachyos-lts/initramfs"
+    report_label='Systemd drop-in evidence'
+    if [[ $mode == mkinitcpio-config-report ]]; then report_label='mkinitcpio input report'; fi
+    pacman -Q >"$logs/packages.before-systemd-report"
+
+    assert_reported_dropin() {
+        /usr/bin/python3 - "$dropin" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+receipt = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
+reports = receipt["systemd_reports"]
+assert set(reports) == {"linux-cachyos", "linux-cachyos-lts"}
+for report in reports.values():
+    assert "systemd-fsck@.service" in report["lookups"]
+    files = [row for row in report["files"] if row[0] == str(path)]
+    if path.exists():
+        assert files == [[str(path), sha256(path.read_bytes()).hexdigest(), "644"]]
+    else:
+        assert files == []
+PY
+    }
+
+    check_reported_dropin_change() {
+        local scenario=$1 expect_member=$2
+        b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/$scenario.standard-before"
+        assert_state manual complete unknown 2
+        run_upgrade "$scenario"
+        assert_lts_only "$scenario"
+        grep -Fq "$report_label for linux-cachyos no longer matches:" "$logs/$scenario.log"
+        bash -o pipefail /usr/bin/lsinitcpio --cpio --nocolor --list "$lts_image" >"$logs/$scenario.list"
+        if grep -Fq -- "${dropin#/}" "$logs/$scenario.list"; then
+            [[ $expect_member == present ]] || fail 'The removed drop-in was still in the rebuilt LTS image.'
+        else
+            [[ $expect_member == absent ]] || fail 'The rebuilt LTS image omitted the selected drop-in.'
+        fi
+        pacman -Q | cmp -- "$logs/packages.before-systemd-report" -
+        b2sum --check "$logs/$scenario.standard-before"
+        assert_blocked "$scenario"
+        printf 'PASS %s: replay rejected stale evidence and LTS still rebuilt\n' "$scenario"
+        manual_rebuild "recover-$scenario"
+        assert_reported_dropin
+    }
+
+    assert_reported_dropin
+    run_upgrade missing-systemd-report env BOOT_TEST_SKIP_SYSTEMD_REPORT=1
+    assert_lts_only missing-systemd-report
+    grep -Fq 'Initcpio image generation successful' "$logs/missing-systemd-report.log"
+    grep -Fq 'Could not open or read the systemd input report' "$logs/missing-systemd-report.log"
+    assert_blocked missing-systemd-report
+    printf '%s\n' 'PASS missing-systemd-report: a successful build without a report stayed pending'
+    manual_rebuild recover-missing-systemd-report
+    assert_reported_dropin
+
+    mkdir -- "$dropin_dir"
+    created_dropin=true
+    printf '%s\n' '[Service]' 'Environment=BOOT_CHECK_INPUT_AUDIT=1' >"$dropin"
+    check_reported_dropin_change reported-dropin-added present
+
+    printf '%s\n' '[Service]' 'Environment=BOOT_CHECK_INPUT_AUDIT=2' >"$dropin"
+    check_reported_dropin_change reported-dropin-edited present
+
+    rm -- "$dropin"
+    rmdir -- "$dropin_dir"
+    created_dropin=false
+    check_reported_dropin_change reported-dropin-removed absent
+fi
+
+if [[ $mode == mkinitcpio-config-report ]]; then
+    if [[ -e $config_dir || -L $config_dir ]]; then
+        [[ -d $config_dir && ! -L $config_dir ]] || fail 'Unexpected mkinitcpio drop-in directory.'
+    else
+        mkdir -- "$config_dir"
+        created_config_dir=true
+    fi
+    [[ -z $(find "$config_dir" -maxdepth 1 -name '*.conf' -print -quit) ]] ||
+        fail 'Start from a guest without mkinitcpio drop-ins.'
+    pacman -Q >"$logs/packages.before-config-report"
+
+    assert_reported_config() {
+        /usr/bin/python3 - "$generator_config" "$@" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+from stat import S_IMODE
+import sys
+
+paths = [Path(name) for name in sys.argv[1:]]
+expected = [[str(path), sha256(path.read_bytes()).hexdigest(), format(S_IMODE(path.stat().st_mode), "o")]
+            for path in paths]
+receipt = json.loads(Path("/var/lib/limine/boot-deployment-v1.json").read_bytes())
+reports = receipt["systemd_reports"]
+assert set(reports) == {"linux-cachyos", "linux-cachyos-lts"}
+for report in reports.values():
+    assert report["configuration"] == expected
+PY
+    }
+
+    check_config_report_change() {
+        local scenario=$1 compressor=$2
+        shift 2
+        b2sum "$tree/linux-cachyos/"{vmlinuz,initramfs} >"$logs/$scenario.standard-before"
+        assert_state manual complete unknown 2
+        run_upgrade "$scenario"
+        assert_lts_only "$scenario"
+        grep -Fq 'mkinitcpio input report for linux-cachyos no longer matches: Mkinitcpio configuration' \
+            "$logs/$scenario.log"
+        grep -Fq "Creating $compressor-compressed initcpio image:" "$logs/$scenario.log"
+        pacman -Q | cmp -- "$logs/packages.before-config-report" -
+        b2sum --check "$logs/$scenario.standard-before"
+        assert_blocked "$scenario"
+        printf 'PASS %s: replay rejected stale configuration evidence and LTS built with %s\n' \
+            "$scenario" "$compressor"
+        manual_rebuild "recover-$scenario"
+        assert_reported_config "$@"
+    }
+
+    assert_reported_config
+    created_config_dropins=true
+    printf '%s\n' 'COMPRESSION=zstd' >"$config_first"
+    printf '%s\n' 'COMPRESSION=gzip' >"$config_last"
+    check_config_report_change config-dropins-added gzip "$config_first" "$config_last"
+
+    explicit_config_build=$(mktemp -d /tmp/limine-mkinitcpio.XXXXXXXX)
+    release=$(pacman -Ql linux-cachyos-lts | sed -nE 's|^[^ ]+ /usr/lib/modules/([^/]+)/modules.builtin$|\1|p')
+    [[ $release =~ ^[[:alnum:].+_-]+$ ]]
+    MKINITCPIO_SYSTEMD_INPUT_REPORT="$explicit_config_build/config-report" \
+        /usr/bin/mkinitcpio --nocolor --kernel "$release" --config "$generator_config" \
+        --generate "$explicit_config_build/initramfs" >"$logs/explicit-config.log" 2>&1
+    cat -- "$logs/explicit-config.log"
+    [[ -s $explicit_config_build/initramfs && ! -e $explicit_config_build/config-report &&
+        ! -L $explicit_config_build/config-report ]]
+    grep -Fq 'Creating zstd-compressed initcpio image:' "$logs/explicit-config.log"
+    rm -rf -- "$explicit_config_build"
+    explicit_config_build=
+    printf '%s\n' 'PASS explicit-config: image generated without claiming default drop-in coverage'
+
+    printf '%s\n' 'COMPRESSION=zstd' >"$config_last"
+    check_config_report_change config-dropin-edited zstd "$config_first" "$config_last"
+
+    rm -- "$config_first" "$config_last"
+    created_config_dropins=false
+    check_config_report_change config-dropins-removed zstd
+fi
+
+if [[ $mode == package ]]; then
+    run_upgrade old-limine-writer unshare --mount --propagation private bash -euc '
+        mount -o bind,ro -- "$1" "$2"
+        shift 2
+        exec "$@"
+    ' bash "$media/old-limine$installer" "$installer"
+    assert_lts_only old-limine-writer
+    grep -Fq 'Initcpio image generation successful' "$logs/old-limine-writer.log"
+    assert_blocked old-limine-writer
+    printf '%s\n' 'PASS old-limine-writer: LTS built but reboot stayed pending without completion evidence'
+    manual_rebuild recover-old-writer
+
+    b2sum /var/lib/limine/boot-deployment-v1.json "$tree/.boot-deployment-v1.json" \
+        >"$logs/missing-marker.before"
+    mv -- "$marker" "$saved_marker"
+    assert_state manual complete unknown 2
+    "$updater" "$packages" lts >"$logs/missing-marker.log" 2>&1
+    cat -- "$logs/missing-marker.log"
+    assert_lts_only missing-marker
+    grep -Fq 'Initcpio image generation successful' "$logs/missing-marker.log"
+    grep -Fqx "Boot check: The packaged pilot's integration is absent or has changed. Image builds can continue." \
+        "$logs/missing-marker.log"
+    grep -Fq 'Boot deployment could not be verified' "$logs/missing-marker.log"
+    if grep -Eq 'Reboot is recommended|Would you like to reboot now|TEST SYSTEMCTL' "$logs/missing-marker.log"; then
+        fail 'The incomplete pilot integration permitted reboot advice.'
+    fi
+    mv -- "$saved_marker" "$marker"
+    b2sum --check "$logs/missing-marker.before"
+    assert_state manual complete unknown 2
+    printf '%s\n' 'PASS missing-pilot-marker: LTS built and the old receipt stayed unverified after marker restoration'
+    manual_rebuild recover-missing-marker
+
+    lts_archive="$packages/linux-cachyos-lts-6.18.67-1-x86_64_v3.pkg.tar.zst"
+    pilot_bundle=$(pilot_archive 1)
+    pacman -U --noconfirm "$pilot_bundle" "$lts_archive" >"$logs/bundled-pilot-change.log" 2>&1
+    cat -- "$logs/bundled-pilot-change.log"
+    [[ $(pacman -Q "$pilot") == "$pilot 0.1.0-1" ]]
+    assert_lts_only bundled-pilot-change
+    grep -Fqx 'Boot check: The shared boot inputs changed or could not be verified.' \
+        "$logs/bundled-pilot-change.log"
+    assert_state alpm pending unknown 2
+    if grep -Fq 'Reboot is recommended' "$logs/bundled-pilot-change.log"; then
+        fail 'A bundled pilot version change permitted reuse.'
+    fi
+    printf '%s\n' 'PASS bundled-pilot-change: combined pilot downgrade and kernel reinstall left verification pending'
+    manual_rebuild recover-bundled-change
+
+    b2sum "${boot_files[@]}" /var/lib/limine/boot-deployment-v1.json \
+        "$tree/.boot-deployment-v1.json" >"$logs/pilot-remove.before"
+    /usr/bin/cachyos-boot-check pilot-disable
+    [[ ! -e $marker && ! -L $marker && ! -e $helper && ! -L $helper ]]
+    pacman -R --noconfirm "$pilot"
+    [[ ! -e /usr/bin/cachyos-boot-check && ! -L /usr/bin/cachyos-boot-check ]]
+    [[ ! -e /usr/lib/cachyos-boot-check-pilot ]]
+    b2sum --check "$logs/pilot-remove.before"
+    printf '%s\n' 'PASS pilot-deactivate-and-remove: active files and package removed, boot records unchanged'
+fi
