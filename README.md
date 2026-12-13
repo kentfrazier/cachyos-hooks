@@ -91,10 +91,10 @@ boot layout, disable its integration in reverse activation order.
    symlink to `/dev/null` in `/etc/pacman.d/hooks/`.
 
 In the VM example, the checker writes a fresh pending pair before building
-if the existing records are missing, stale, or already marked complete.
-A manual rebuild while a pacman lock still exists also stays unverified.
-Run a full Limine rebuild after the package operation finishes to verify
-the deployment.
+if the existing records are missing, stale, or already marked complete, or
+if the pacman lock cannot be inspected. A manual rebuild while a pacman lock
+still exists also stays unverified. Run a full Limine rebuild after the
+package operation finishes or a stale lock is resolved.
 
 The example advisory consumers use the installed pacman hook to detect
 whether verification is enabled. If the hook stays disabled throughout an

@@ -408,7 +408,7 @@ HOOK
         ticket_loss_hook=
         grep -Fq 'Discard boot checker transaction ticket for VM test' "$logs/missing-pacman-ticket.log"
         assert_lts_only missing-pacman-ticket
-        grep -Fqx 'VM freshness: marked ALPM deployment pending without a confirmed pacman ticket' \
+        grep -Fqx 'VM freshness: marked ALPM deployment pending without confirmed pacman records' \
             "$logs/missing-pacman-ticket.log"
         grep -Fq 'Could not confirm the pacman pending record.' "$logs/missing-pacman-ticket.log"
         grep -Fq 'Initcpio image generation successful' "$logs/missing-pacman-ticket.log"

@@ -15,11 +15,19 @@ from validator.artifacts import (
     digest,
     package_kernels,
     run,
+    stat_if_present,
 )
 from validator.transaction import current_alpm_transaction
 
 
 BOOT_PARTITION_LOCK = Path("/run/lock/boot-partition.lock")
+
+
+def pacman_lock_present(path):
+    try:
+        return stat_if_present(path) is not None
+    except OSError as error:
+        raise UnknownArtifacts("Could not inspect the pacman database lock.") from error
 
 
 def check_inherited_boot_lock(fd):
@@ -71,7 +79,7 @@ def inspect_deployment(pacman_hook, *, exclusive=False, allow_module_free=False,
         raise UnknownArtifacts("Could not identify the active package database.")
     db_lock = db_dir / "db.lck"
     before = (db_dir / "local").stat()
-    if db_lock.exists() != pacman_hook:
+    if pacman_lock_present(db_lock) != pacman_hook:
         raise UnknownArtifacts("Package database lock does not match the check context.")
     transaction = current_alpm_transaction(db_lock) if pacman_hook else None
     if pacman_hook and transaction is None:
@@ -101,7 +109,7 @@ def inspect_deployment(pacman_hook, *, exclusive=False, allow_module_free=False,
                 or not os.path.samestat(BOOT_PARTITION_LOCK.stat(follow_symlinks=False), identity)
                 or not os.path.samestat(before, final)
                 or before.st_mtime_ns != final.st_mtime_ns
-                or db_lock.exists() != pacman_hook
+                or pacman_lock_present(db_lock) != pacman_hook
                 or (pacman_hook and current_alpm_transaction(db_lock) != transaction)):
             raise UnknownArtifacts("Boot or package state changed during verification.")
         if inherited_fd is not None:

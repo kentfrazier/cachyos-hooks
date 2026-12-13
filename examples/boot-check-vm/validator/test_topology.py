@@ -1,8 +1,12 @@
+import errno
+from functools import partial
 from hashlib import blake2b
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from validator.topology import TopologyInvalid, TopologyUnknown, discover_topology
 
@@ -159,6 +163,23 @@ class TopologyTests(unittest.TestCase):
         updated = {entry.package: entry.configuration_sha256 for entry in self.check().entries}
         self.assertNotEqual(first["linux-cachyos-lts"], updated["linux-cachyos-lts"])
         self.assertEqual(first["linux-cachyos"], updated["linux-cachyos"])
+
+    def test_unknown_if_hook_or_configuration_directory_cannot_be_listed(self):
+        self.write("/etc/limine-entry-tool.d/20-local.conf", "ENABLE_UKI=no\n")
+        self.assertEqual(self.check().default_package, "linux-cachyos-lts")
+        for directory in ("etc/limine-entry-tool.d", "etc/pacman.d/hooks"):
+            unavailable = self.root / directory
+
+            def fail_listing(list_directory, path):
+                if Path(path) == unavailable:
+                    raise OSError(errno.EIO, "Could not list the configuration or hook directory")
+                return list_directory(path)
+
+            with (self.subTest(directory=directory),
+                  patch("os.scandir", side_effect=partial(fail_listing, os.scandir)),
+                  patch("os.listdir", side_effect=partial(fail_listing, os.listdir)),
+                  self.assertRaisesRegex(TopologyUnknown, "could not obtain reliable evidence")):
+                self.check()
 
     def test_administrator_hook_must_match_the_audited_example(self):
         source = Path(__file__).resolve().parents[1]

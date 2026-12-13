@@ -48,6 +48,14 @@ def run(*args):
     )
 
 
+def stat_if_present(path):
+    """Return file metadata, or None only when lookup confirms absence."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def package_kernels(package_listing, root=Path("/")):
     """Use libalpm's installed file lists, including files absent on disk."""
     files = {}

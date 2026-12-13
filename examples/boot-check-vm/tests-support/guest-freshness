@@ -19,8 +19,8 @@ PILOT_LIBRARY = Path("/usr/lib/cachyos-boot-check-pilot")
 module_dir = (PILOT_LIBRARY if Path(__file__).resolve().parent == PILOT_LIBRARY
               else Path("/usr/local/lib/boot-integrity-test/python"))
 sys.path.insert(0, str(module_dir))
-from validator.artifacts import InvalidArtifacts, UnknownArtifacts, digest, package_kernels, run
-from validator.check import BOOT_PARTITION_LOCK, check_inherited_boot_lock, inspect_deployment
+from validator.artifacts import InvalidArtifacts, UnknownArtifacts, digest, package_kernels, run, stat_if_present
+from validator.check import BOOT_PARTITION_LOCK, check_inherited_boot_lock, inspect_deployment, pacman_lock_present
 from validator.topology import TopologyInvalid, TopologyUnknown
 from validator.transaction import _parent_and_start, current_alpm_transaction
 
@@ -411,24 +411,30 @@ def prepare_deployment(fd, pid=None):
         except UnknownArtifacts as error:
             print(f"Boot check: {error} Image builds can continue.", file=sys.stderr)
             return
-    source = "alpm" if DB_LOCK.exists() else "manual"
-    if source == "alpm":
-        try:
+    try:
+        source = "alpm" if pacman_lock_present(DB_LOCK) else "manual"
+        if source == "alpm":
             generation = active_ticket()["generation"]
             require_pending(source, generation)
-        except (UnknownArtifacts, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-            if not POST_HOOK_STATUS:
-                raise
-            # A rebuild can proceed after invalidating the old receipt. It
-            # cannot verify or reuse evidence without the matching ALPM ticket.
-            mark_pending(source)
-            print("VM freshness: marked ALPM deployment pending without a confirmed pacman ticket")
-            print("Boot check: Could not confirm the pacman pending record. "
-                  "Image builds can continue while verification is pending. "
-                  "Run limine-mkinitcpio after the package operation to verify the deployment.",
-                  file=sys.stderr)
-            return
-    else:
+    except (UnknownArtifacts, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        if not POST_HOOK_STATUS:
+            raise
+        # An unconfirmed lock or transaction cannot establish the context
+        # for verification. Invalidate the old receipt before building.
+        mark_pending("alpm")
+        print("VM freshness: marked ALPM deployment pending without confirmed pacman records")
+        if isinstance(error, UnknownArtifacts):
+            reason = str(error)
+        elif isinstance(error, FileNotFoundError):
+            reason = "The pacman ticket or one of the pending records is missing."
+        else:
+            reason = f"Could not read pacman verification state ({type(error).__name__})."
+        print(f"Boot check: Could not confirm the pacman pending record. {reason}", file=sys.stderr)
+        print("Boot check: Image builds can continue while verification is pending. "
+              "Run limine-mkinitcpio after the package operation finishes or a stale lock is resolved.",
+              file=sys.stderr)
+        return
+    if source == "manual":
         generation = mark_pending(source)
     # A manual rebuild invalidates the old receipt before checking whether
     # this installer can provide evidence. Only evidence failures can be skipped.
@@ -522,7 +528,7 @@ def register_build_report(fd, pid, release, output):
         workspace = report_workspace(directory)
         report = directory / f"{release}.systemd-inputs"
         if (prepared["report_workspace"] not in (None, workspace)
-                or release in prepared["reported_releases"] or report.exists() or report.is_symlink()):
+                or release in prepared["reported_releases"] or stat_if_present(report) is not None):
             raise UnknownArtifacts("The installer repeated a build or changed workspaces.")
     except (UnknownArtifacts, OSError):
         prepared["build_inputs"] = None
@@ -717,10 +723,17 @@ def require_pilot_integration():
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
                     or directory.resolve(strict=True) != directory):
                 raise UnknownArtifacts(f"The Limine hook directory is not protected: {directory}")
-            active = {hook for hook in directory.iterdir()
-                      if not hook.name.startswith(".") and not hook.name.endswith(".disabled")
-                      and hook.is_file() and os.access(hook, os.X_OK, effective_ids=True)}
-            if path not in active:
+            active = set()
+            for hook in directory.iterdir():
+                if hook.name.startswith(".") or hook.name.endswith(".disabled"):
+                    continue
+                try:
+                    mode = hook.stat().st_mode
+                except OSError as error:
+                    raise UnknownArtifacts(f"Could not classify Limine boot hook {hook}.") from error
+                if stat.S_ISREG(mode) and mode & 0o111:
+                    active.add(hook)
+            if path not in active or not os.access(path, os.X_OK, effective_ids=True):
                 raise UnknownArtifacts(f"The required Limine hook is disabled: {path}")
             for hook in active - {path}:
                 pinned = allowed.get(str(hook))
@@ -739,7 +752,7 @@ def require_pilot_integration():
 
 
 def configure_pilot(enable):
-    if module_dir != PILOT_LIBRARY or DB_LOCK.exists():
+    if module_dir != PILOT_LIBRARY or pacman_lock_present(DB_LOCK):
         raise UnknownArtifacts("Pilot activation needs the installed package outside a transaction.")
     files = [(path, (PILOT_LIBRARY / "integration" / path.name).read_bytes(), mode)
              for path, mode in ((PILOT_HOOK, 0o644), (PILOT_HELPER, 0o755))]

@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import errno
+from functools import partial
 from hashlib import blake2b
 from io import BytesIO, StringIO
 import os
@@ -211,25 +212,30 @@ class GuestRecordTests(unittest.TestCase):
                 "mark_pending": pending, "record_preparation": record,
             }), patch("sys.stdout", new_callable=StringIO) as output,
                   patch("sys.stderr", new_callable=StringIO) as errors):
-                for bad_ticket, bad_pair in (
-                    (FileNotFoundError("no ticket"), None),
-                    (UnknownArtifacts("wrong transaction"), None),
-                    (None, UnknownArtifacts("pending pair does not match")),
+                for bad_lock, bad_ticket, bad_pair in (
+                    (None, FileNotFoundError("no ticket"), None),
+                    (None, UnknownArtifacts("wrong transaction"), None),
+                    (None, None, UnknownArtifacts("pending pair does not match")),
+                    (UnknownArtifacts("Could not inspect the pacman database lock."), None, None),
                 ):
-                    with self.subTest(ticket=bad_ticket, pending=bad_pair), patch.dict(main.__globals__, {
+                    with (self.subTest(lock=bad_lock, ticket=bad_ticket, pending=bad_pair),
+                          patch.dict(main.__globals__, {
+                        "pacman_lock_present": Mock(return_value=True, side_effect=bad_lock),
                         "active_ticket": Mock(return_value={"generation": "earlier"}, side_effect=bad_ticket),
                         "require_pending": Mock(side_effect=bad_pair),
-                    }):
+                    })):
                         pending.reset_mock()
                         self.assertEqual(main(["deployment-prepare", "200", "100"]), 0)
                         pending.assert_called_once_with("alpm")
                         record.assert_not_called()
                         self.assertTrue(output.getvalue().endswith(
-                            "VM freshness: marked ALPM deployment pending without a confirmed pacman ticket\n"))
+                            "VM freshness: marked ALPM deployment pending without confirmed pacman records\n"))
+                        self.assertIn("Could not confirm the pacman pending record.", errors.getvalue())
+                        if bad_lock:
+                            self.assertIn(str(bad_lock), errors.getvalue())
                         self.assertTrue(errors.getvalue().endswith(
-                            "Could not confirm the pacman pending record. "
                             "Image builds can continue while verification is pending. "
-                            "Run limine-mkinitcpio after the package operation to verify the deployment.\n"))
+                            "Run limine-mkinitcpio after the package operation finishes or a stale lock is resolved.\n"))
                         pending.side_effect = OSError("pending write failed")
                         self.assertEqual(main(["deployment-prepare", "200", "100"]), 2)
                         record.assert_not_called()
@@ -319,14 +325,13 @@ class GuestRecordTests(unittest.TestCase):
         }), patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}),
               patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO) as errors):
             removals.touch()
-            lstat = os.lstat
-
-            def fail_queue_lookup(path, *args, **kwargs):
+            def fail_queue_lookup(lookup, path, *args, **kwargs):
                 if Path(path) == removals:
                     raise OSError(errno.EIO, "Could not inspect removal queue")
-                return lstat(path, *args, **kwargs)
+                return lookup(path, *args, **kwargs)
 
-            with patch("os.lstat", side_effect=fail_queue_lookup):
+            with (patch("os.lstat", side_effect=partial(fail_queue_lookup, os.lstat)),
+                  patch("os.stat", side_effect=partial(fail_queue_lookup, os.stat))):
                 self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
             self.assertIn("Could not check whether Limine has queued kernel removals.", errors.getvalue())
             calls.sync.assert_not_called()
@@ -395,7 +400,20 @@ class GuestRecordTests(unittest.TestCase):
                 unfamiliar.touch(mode=0o755)
                 with self.assertRaisesRegex(UnknownArtifacts, "does not support boot hook"):
                     check()
+                original_stat = Path.stat
+
+                def fail_hook_lookup(path, **kwargs):
+                    if path == unfamiliar:
+                        raise OSError(errno.EIO, "Could not stat hook")
+                    return original_stat(path, **kwargs)
+
+                with (patch.object(Path, "stat", fail_hook_lookup),
+                      self.assertRaisesRegex(UnknownArtifacts, "Could not classify Limine boot hook")):
+                    check()
                 unfamiliar.unlink()
+                with (patch("os.access", return_value=False),
+                      self.assertRaisesRegex(UnknownArtifacts, "required Limine hook is disabled")):
+                    check()
                 post_hook.chmod(0o644)
                 with self.assertRaisesRegex(UnknownArtifacts, "required Limine hook is disabled"):
                     check()
