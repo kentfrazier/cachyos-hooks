@@ -8,14 +8,17 @@ mkinitcpio images. The checker and guest runner require the disposable guest.
 
 The pacman hook marks deployment pending before package writes. The Limine
 pre-hook checks that the pending record belongs to the current transaction.
-If it cannot confirm the record, it writes a new pending pair and lets the
-images build while verification stays pending. A manual rebuild also starts
-with a new pending pair under the boot lock.
+If the records are missing, stale, or already complete, it writes a new
+pending pair and lets the images build while verification stays pending.
+A manual rebuild creates a new pending pair under the boot lock. It stays
+unverified if a pacman lock is still present. Run a full rebuild after the
+package operation finishes to verify the deployment.
 
 If the checker cannot establish pending state, the pre-hook stops the rebuild
 and warns against rebooting. By then, pacman may have replaced the kernel
 modules while the older boot images are still in place. Restore the checker
-and run a full rebuild to repair and verify the deployment.
+or repair the reported lock or record error, then run a full rebuild to
+repair and verify the deployment.
 
 The generator wrapper registers each regular build and puts its report in the
 installer’s private workspace. The final post-hook requires
@@ -25,8 +28,9 @@ Fallback and UKI builds are outside the pilot. The checker looks for fallback
 output in the installer workspace even when registration failed. An unfamiliar
 executable boot hook also leaves verification pending because an earlier hook
 can warn while Limine still reports success. The final hook lets Limine report
-its own failure and clear any queued kernel removals. After cleanup, run a full
-rebuild to verify the new deployment.
+its own failure and clear any queued kernel removals. A present or unreadable
+removal queue leaves verification pending. After cleanup, run a full rebuild
+to verify the new deployment.
 
 The VM used the unmodified Limine installer at `7138f95` and the native
 mkinitcpio report prototype at `33dabb8` from the handoff workspace's
@@ -57,9 +61,10 @@ python3 -B -m unittest discover -s tests
 (cd examples/boot-check-vm && python3 -B -m unittest discover -s validator)
 ```
 
-The integration run used `guest-run-checker mkinitcpio-post-hook-report`
-from read-only media with the frozen guest and signed packages. All 23
-scenarios passed. The LTS-only upgrade reused the standard kernel’s earlier
+The full integration run at `4570a28` used
+`guest-run-checker mkinitcpio-post-hook-report` from read-only media with
+the frozen guest and signed packages. All 23 scenarios passed. The LTS-only
+upgrade reused the standard kernel’s earlier
 evidence. Missing evidence and an unfamiliar warning hook withheld both
 reboot advisories. When a temporary test hook discarded the pacman ticket
 before Limine ran, LTS rebuilt and both opted-in advisories stayed blocked.
@@ -70,3 +75,8 @@ these runs kept verification pending. Regular rebuilds restored verification.
 The recovered guest booted the upgraded LTS kernel with zero failed units.
 The checker returned `unknown` on cold boot until Limine initialized the
 volatile boot partition lock. It then verified the same deployment.
+
+After the removal queue fix, six targeted VM cases passed on a fresh overlay.
+They covered a full rebuild, an LTS-only upgrade, and recovery from a lost
+pacman ticket and a queued removal. The filesystem error was exercised
+separately by the automated test.

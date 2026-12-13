@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import errno
 from hashlib import blake2b
 from io import BytesIO, StringIO
 import os
@@ -59,7 +60,7 @@ class GuestRecordTests(unittest.TestCase):
 
     def test_post_hook_evidence_uses_only_builds_registered_for_this_run(self):
         builds = self.helper["post_hook_builds"]
-        workspace = ["/tmp/limine-mkinitcpio.Example", 1, 2]
+        workspace = [self.enterContext(TemporaryDirectory()), 1, 2]
         prepared = {"report_workspace": workspace, "reported_releases": ["lts"]}
         actual = {"linux-cachyos": ("standard", "kernel", "image"),
                   "linux-cachyos-lts": ("lts", "lts-kernel", "lts-image")}
@@ -208,7 +209,8 @@ class GuestRecordTests(unittest.TestCase):
                 "require_guest": Mock(), "DB_LOCK": lock,
                 "installer_identity": Mock(return_value="installer"),
                 "mark_pending": pending, "record_preparation": record,
-            }), patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO) as errors):
+            }), patch("sys.stdout", new_callable=StringIO) as output,
+                  patch("sys.stderr", new_callable=StringIO) as errors):
                 for bad_ticket, bad_pair in (
                     (FileNotFoundError("no ticket"), None),
                     (UnknownArtifacts("wrong transaction"), None),
@@ -222,9 +224,12 @@ class GuestRecordTests(unittest.TestCase):
                         self.assertEqual(main(["deployment-prepare", "200", "100"]), 0)
                         pending.assert_called_once_with("alpm")
                         record.assert_not_called()
+                        self.assertTrue(output.getvalue().endswith(
+                            "VM freshness: marked ALPM deployment pending without a confirmed pacman ticket\n"))
                         self.assertTrue(errors.getvalue().endswith(
                             "Could not confirm the pacman pending record. "
-                            "Image builds can continue while verification is pending.\n"))
+                            "Image builds can continue while verification is pending. "
+                            "Run limine-mkinitcpio after the package operation to verify the deployment.\n"))
                         pending.side_effect = OSError("pending write failed")
                         self.assertEqual(main(["deployment-prepare", "200", "100"]), 2)
                         record.assert_not_called()
@@ -233,6 +238,16 @@ class GuestRecordTests(unittest.TestCase):
                         with patch.dict(main.__globals__, {"POST_HOOK_STATUS": False}):
                             self.assertEqual(main(["deployment-prepare", "200"]), 2)
                         pending.assert_not_called()
+
+    def test_missing_preparation_record_reports_the_cause(self):
+        main = self.helper["main"]
+        with (patch.dict(main.__globals__, {
+            "POST_HOOK_STATUS": True, "require_guest": Mock(),
+            "read_record": Mock(side_effect=FileNotFoundError),
+        }), patch("sys.stderr", new_callable=StringIO) as errors):
+            self.assertEqual(main(["deployment-report", "200", "100", "lts", "/tmp/image"]), 2)
+        self.assertEqual(errors.getvalue(),
+                         "Boot check: No verification preparation was recorded for this rebuild.\n")
 
     def test_completion_requires_success_and_a_drained_removal_queue(self):
         main = self.helper["main"]
@@ -267,7 +282,7 @@ class GuestRecordTests(unittest.TestCase):
                     self.assertIn("Unsupported final hook", errors.getvalue())
                 write.assert_not_called()
 
-    def test_completion_checks_for_fallback_after_failed_invalidation_and_syncs_before_writing(self):
+    def test_completion_refuses_unverified_state_and_syncs_before_writing(self):
         main = self.helper["main"]
         inputs = {"configuration": "unchanged"}
         builds = {f"linux-{release}": (release, f"{release}-kernel", f"{release}-image")
@@ -289,9 +304,10 @@ class GuestRecordTests(unittest.TestCase):
         prepared = {"source": "manual", "installer": "installer", "generation": "generation",
                     "build_inputs": inputs, "report_workspace": workspace,
                     "reported_releases": [kernel.release for kernel in kernels]}
+        removals = Path(scratch) / "remove-list"
         with (patch.dict(main.__globals__, {
             "POST_HOOK_STATUS": True, "STOCK_REPORTS": True, "SYSTEMD_REPORTS": True, "REUSE": True,
-            "REMOVAL_QUEUE": Path(scratch) / "remove-list", "require_guest": Mock(),
+            "REMOVAL_QUEUE": removals, "require_guest": Mock(),
             "require_pending": Mock(), "require_pilot_integration": Mock(),
             "read_record": lambda _: (prepared.copy(), b""), "installer_identity": lambda *_: "installer",
             "inspect_deployment": lambda *_, **__: nullcontext((None, kernels, None)),
@@ -302,12 +318,26 @@ class GuestRecordTests(unittest.TestCase):
             "write_completion": calls.write_completion,
         }), patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}),
               patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO) as errors):
+            removals.touch()
+            lstat = os.lstat
+
+            def fail_queue_lookup(path, *args, **kwargs):
+                if Path(path) == removals:
+                    raise OSError(errno.EIO, "Could not inspect removal queue")
+                return lstat(path, *args, **kwargs)
+
+            with patch("os.lstat", side_effect=fail_queue_lookup):
+                self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+            self.assertIn("Could not check whether Limine has queued kernel removals.", errors.getvalue())
+            calls.sync.assert_not_called()
+            calls.write_completion.assert_not_called()
+            removals.unlink()
             fallback = Path(scratch) / "initramfs-fallback"
             failed_write = Mock(side_effect=OSError("could not invalidate preparation"))
             with patch.dict(main.__globals__, {"write_record": failed_write}):
                 self.assertEqual(main(["deployment-report", "200", "100", "lts", str(fallback)]), 2)
             failed_write.assert_called_once()
-            self.assertEqual(prepared["build_inputs"], inputs)
+            self.assertIsNone(failed_write.call_args.args[1]["build_inputs"])
             for make_fallback in (fallback.touch, lambda: fallback.symlink_to(Path(scratch) / "missing")):
                 make_fallback()
                 self.assertEqual(main(["deployment-complete", "200", "100"]), 2)

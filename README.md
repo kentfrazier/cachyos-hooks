@@ -90,8 +90,12 @@ boot layout, disable its integration in reverse activation order.
    package-managed copy in `/usr/share/libalpm/hooks/`, create a same-name
    symlink to `/dev/null` in `/etc/pacman.d/hooks/`.
 
-In the VM example, if the pacman transaction record is missing, the checker
-writes a fresh pending record before building and leaves verification pending.
+In the VM example, the checker writes a fresh pending pair before building
+if the existing records are missing, stale, or already marked complete.
+A manual rebuild while a pacman lock still exists also stays unverified.
+Run a full Limine rebuild after the package operation finishes to verify
+the deployment.
+
 The example advisory consumers use the installed pacman hook to detect
 whether verification is enabled. If the hook stays disabled throughout an
 update, they use their usual reboot advice. When re-enabling the integration,

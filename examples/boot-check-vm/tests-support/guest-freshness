@@ -422,9 +422,11 @@ def prepare_deployment(fd, pid=None):
             # A rebuild can proceed after invalidating the old receipt. It
             # cannot verify or reuse evidence without the matching ALPM ticket.
             mark_pending(source)
-            print("VM freshness: marked ALPM deployment pending")
+            print("VM freshness: marked ALPM deployment pending without a confirmed pacman ticket")
             print("Boot check: Could not confirm the pacman pending record. "
-                  "Image builds can continue while verification is pending.", file=sys.stderr)
+                  "Image builds can continue while verification is pending. "
+                  "Run limine-mkinitcpio after the package operation to verify the deployment.",
+                  file=sys.stderr)
             return
     else:
         generation = mark_pending(source)
@@ -497,8 +499,18 @@ def report_workspace(path):
     return [str(path), info.st_dev, info.st_ino]
 
 
+def read_preparation():
+    try:
+        prepared, _ = read_record(PREPARED)
+    except FileNotFoundError as error:
+        if not POST_HOOK_STATUS:
+            raise
+        raise UnknownArtifacts("No verification preparation was recorded for this rebuild.") from error
+    return prepared
+
+
 def register_build_report(fd, pid, release, output):
-    prepared, _ = read_record(PREPARED)
+    prepared = read_preparation()
     if prepared["installer"] != installer_identity(fd, pid) or prepared["build_inputs"] is None:
         raise UnknownArtifacts("No verified preparation for this mkinitcpio build.")
     require_pending(prepared["source"], prepared["generation"])
@@ -584,7 +596,13 @@ def complete_deployment(fd, manifest=None, *, pid=None):
     if POST_HOOK_STATUS:
         if os.environ.get("KERNEL_INSTALL_STATUS") != "success":
             raise UnknownArtifacts("Limine did not report a successful kernel installation.")
-        if os.path.lexists(REMOVAL_QUEUE):
+        try:
+            REMOVAL_QUEUE.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise UnknownArtifacts("Could not check whether Limine has queued kernel removals.") from error
+        else:
             raise UnknownArtifacts("Limine kernel removal cleanup is still queued. "
                                    "Rebuild after Limine finishes cleanup to verify the deployment.")
         # Only the report binds the fresh build to the deployed initramfs.
@@ -592,7 +610,7 @@ def complete_deployment(fd, manifest=None, *, pid=None):
             raise UnknownArtifacts("This profile requires native mkinitcpio reports.")
     if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
         require_pilot_integration()
-    prepared, _ = read_record(PREPARED)
+    prepared = read_preparation()
     source = prepared["source"]
     if source not in {"alpm", "manual"} or prepared["installer"] != installer_identity(fd, pid):
         raise UnknownArtifacts("No preparation for this installer and boot partition lock.")
