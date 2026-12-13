@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Run the VM checker from the supported Limine pre- and post-hooks.
+set -euo pipefail
+
+[[ ${HOOK_CALLER:-} == limine-mkinitcpio-install ]] || exit 0
+case ${0##*/} in
+    05-cachyos-boot-prepare) exec /usr/bin/cachyos-boot-check deployment-prepare 200 ;;
+    99-cachyos-boot-complete) exec /usr/bin/cachyos-boot-check deployment-complete 200 ;;
+    *) exit 2 ;;
+esac

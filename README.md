@@ -26,12 +26,13 @@ deployment hooks. The provider is responsible for verifying the full set of
 boot inputs, including changes made outside pacman.
 [Pending deployment hook](examples/05-cachyos-boot-deployment-pending.hook)
 
-The example is for provider integration. Use a Limine build with the
-mkinitcpio completion interface and activate the components in this order.
+The example is for provider integration. Use a Limine build that reports
+the mkinitcpio install status to post-hooks and activate these components in
+order.
 
 1. Install a compatible provider of `/usr/bin/cachyos-boot-check`.
 2. Install the pending hook in `/etc/pacman.d/hooks/`.
-3. Enable the provider's `/usr/lib/limine/mkinitcpio-deployment` helper.
+3. Enable the provider's Limine pre- and post-hooks and its generator integration.
 
 Verify a full rebuild before relying on reboot advice. Each advisory you use
 must consult `/usr/bin/cachyos-boot-check`. Use a checker-aware
@@ -49,10 +50,10 @@ pending until the provider verifies a full rebuild.
 ### Evidence for targeted kernel rebuilds
 
 A kernel selected for rebuild needs fresh evidence from the current transaction,
-including when pacman reinstalls the same version. The Limine completion helper
-receives the hashes of the images Limine rebuilt. The provider uses the effective
-transaction targets to decide which kernels needed fresh output. Without verified
-targets, require fresh builds for all required kernels.
+including when pacman reinstalls the same version. The provider uses the effective
+transaction targets to decide which kernels need fresh output. It checks each fresh
+report against the published image. Without verified targets, require fresh builds
+for all required kernels.
 
 `boot_deployment.py` is reference code for provider developers. A provider
 supplies the runtime executable and can use this helper to check whether the
@@ -60,9 +61,8 @@ evidence covers all required kernels. It must establish which transaction
 ran and that the prior record was complete on the same root and boot
 filesystems. For an untouched kernel, it must verify that the shared inputs,
 per-kernel inputs, deployed files, and menu entry still match that record. It
-must check the selected boot entry and that both the pending hook and
-completion helper were active. If any evidence is missing, leave verification
-pending.
+must check the selected boot entry and that the pending and Limine boot hooks
+were active. If any evidence is missing, leave verification pending.
 
 For reuse, bind the recorded input inventory to the producer profile, deployment
 generation, kernel release and image hashes. The inventory must cover the
@@ -77,9 +77,9 @@ A checker-only update can proceed if the package owns no matched paths and
 the transaction changes no tracked boot inputs. A bundled upgrade that changes
 tracked files still runs the installed checker before package writes.
 
-Disable the Limine completion helper before disabling the pending hook. Otherwise
-the helper may stop an image build when it cannot find the pending record. To
-disable a manually installed hook, rename it so the name no longer ends in
+Disable the provider's Limine boot hooks and generator integration before
+disabling the pending hook. To disable a manually installed hook, rename it
+so the name no longer ends in
 `.hook`. For a package-managed hook in `/usr/share/libalpm/hooks/`, mask it with
 a same-name symlink to `/dev/null` in the administrator hook directory. Disable
 both before removing the checker, switching bootloaders, or repairing a system

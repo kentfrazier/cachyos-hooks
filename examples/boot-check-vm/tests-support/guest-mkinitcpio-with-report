@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Collect native build evidence in the VM without changing Limine's installer.
+set -euo pipefail
+
+export MKINITCPIO_SYSTEMD_INPUT_REPORT=""
+if [[ ${HOOK_CALLER:-} == limine-mkinitcpio-install && $# -ge 5 &&
+    $1 == --kernel && $3 == --no-cmdline && $4 == --generate ]]; then
+    installer=$PPID
+    if report=$(/usr/bin/cachyos-boot-check deployment-report 200 "$installer" "$2" "$5") &&
+        [[ -z ${BOOT_TEST_SKIP_SYSTEMD_REPORT:-} ]]; then
+        MKINITCPIO_SYSTEMD_INPUT_REPORT=$report
+    fi
+fi
+exec /usr/local/lib/boot-integrity-test/mkinitcpio "$@"

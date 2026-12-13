@@ -3,7 +3,9 @@ from pathlib import Path
 import runpy
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from validator.artifacts import UnknownArtifacts
 
 
 class GuestRecordTests(unittest.TestCase):
@@ -47,3 +49,38 @@ class GuestRecordTests(unittest.TestCase):
               patch.dict(main.__globals__, {"configure_pilot": unexpected_activation}),
               patch("sys.stderr", new_callable=StringIO)):
             self.assertEqual(main(["pilot-enable"]), 2)
+
+    def test_post_hook_evidence_uses_only_builds_registered_for_this_run(self):
+        builds = self.helper["post_hook_builds"]
+        workspace = ["/tmp/limine-mkinitcpio.Example", 1, 2]
+        prepared = {"report_workspace": workspace, "reported_releases": ["lts"]}
+        actual = {"linux-cachyos": ("standard", "kernel", "image"),
+                  "linux-cachyos-lts": ("lts", "lts-kernel", "lts-image")}
+        with patch.dict(builds.__globals__, {"report_workspace": lambda _: workspace}):
+            directory, images = builds(prepared, actual)
+        self.assertEqual(directory, Path(workspace[0]))
+        self.assertEqual(images, {"linux-cachyos-lts": actual["linux-cachyos-lts"]})
+        with (patch.dict(builds.__globals__, {"report_workspace": lambda _: workspace[:2] + [3]}),
+              self.assertRaisesRegex(UnknownArtifacts, "workspace changed")):
+            builds(prepared, actual)
+
+    def test_fallback_or_repeated_build_invalidates_the_preparation(self):
+        register = self.helper["register_build_report"]
+        workspace = ["/tmp/limine-mkinitcpio.Example", 1, 2]
+        installer = [100, 200, 200, 3, 4]
+        for output in ("initramfs-fallback", "initramfs"):
+            with self.subTest(output=output):
+                prepared = {"installer": installer, "build_inputs": {}, "source": "manual",
+                            "generation": "generation", "report_workspace": workspace,
+                            "reported_releases": ["lts"]}
+                write = Mock()
+                with (patch.dict(register.__globals__, {
+                    "read_record": lambda _: (prepared, b""),
+                    "installer_identity": lambda *_: installer,
+                    "require_pending": Mock(),
+                    "report_workspace": lambda _: workspace,
+                    "write_record": write,
+                }), self.assertRaises(UnknownArtifacts)):
+                    register(200, 100, "lts", f"{workspace[0]}/{output}")
+                self.assertIsNone(prepared["build_inputs"])
+                write.assert_called_once_with(register.__globals__["PREPARED"], prepared)
