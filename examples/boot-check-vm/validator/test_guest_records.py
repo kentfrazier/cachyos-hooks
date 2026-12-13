@@ -3,6 +3,7 @@ import errno
 from functools import partial
 from hashlib import blake2b
 from io import BytesIO, StringIO
+from itertools import product
 import os
 from pathlib import Path
 import runpy
@@ -367,8 +368,10 @@ class GuestRecordTests(unittest.TestCase):
         main = self.helper["main"]
         root = Path(self.enterContext(TemporaryDirectory()))
         db = root / "pacman"
-        (db / "local").mkdir(parents=True)
+        local_db = db / "local"
+        local_db.mkdir(parents=True)
         db_lock = db / "db.lck"
+        installed_package = local_db / "updated-1.0-1"
         boot_lock = root / "boot-partition.lock"
         topology = SimpleNamespace(config=root / "limine.conf", config_blake2b="digest")
         kernel = SimpleNamespace(package="linux-cachyos-lts", release="lts",
@@ -386,11 +389,18 @@ class GuestRecordTests(unittest.TestCase):
         records = {self.helper["PREPARED"]: (prepared, b""), self.helper["ROOT_RECORD"]: (receipt, data),
                    esp: (self.helper["sidecar"](data, generation), b"")}
         write = Mock()
-        start_pacman = False
+        package_activity = Mock()
+
+        def finish_pacman():
+            before = local_db.stat()
+            db_lock.touch()
+            installed_package.mkdir(exist_ok=True)
+            # Ensure the change is visible even on a filesystem with coarse timestamps.
+            os.utime(local_db, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+            db_lock.unlink()
 
         def replay(*_):
-            if start_pacman:
-                db_lock.touch()
+            package_activity()
             return reports
 
         with boot_lock.open("wb") as inherited:
@@ -424,9 +434,12 @@ class GuestRecordTests(unittest.TestCase):
                       "snapshot": Mock(return_value=evidence), "kernel_evidence": Mock(return_value={}),
                       "reused_kernels": Mock(return_value=()), "write_completion": write,
                   })):
-                for args in (["--protocol=1"], ["deployment-complete", str(inherited.fileno()), "100"]):
-                    with self.subTest(command=args[0]):
-                        start_pacman = True
+                commands = (["--protocol=1"], ["deployment-complete", str(inherited.fileno()), "100"])
+                scenarios = (("lock remains", db_lock.touch), ("transaction finished", finish_pacman))
+                for args, (scenario, activity) in product(commands, scenarios):
+                    with self.subTest(command=args[0], pacman=scenario):
+                        write.reset_mock()
+                        package_activity.side_effect = activity
                         try:
                             with (patch("sys.stdout", new_callable=StringIO) as output,
                                   patch("sys.stderr", new_callable=StringIO) as errors):
@@ -436,8 +449,10 @@ class GuestRecordTests(unittest.TestCase):
                                 self.assertEqual(output.getvalue().strip(), "cachyos-boot-check-v1:unknown")
                             write.assert_not_called()
                         finally:
+                            package_activity.side_effect = None
                             db_lock.unlink(missing_ok=True)
-                        start_pacman = False
+                            if installed_package.exists():
+                                installed_package.rmdir()
                         with patch("sys.stdout", new_callable=StringIO) as output:
                             self.assertEqual(main(args), 0)
                         if args == ["--protocol=1"]:
