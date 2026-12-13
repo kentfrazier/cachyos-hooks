@@ -50,6 +50,7 @@ omitted="$workspace/omitted-installer"
 saved_marker="$workspace/pilot-marker.hook"
 input_alias=
 extra_post_hook=
+failed_generator=
 created_fsck_config=false
 fsck_config=/etc/e2fsck.conf
 dropin_dir=/etc/systemd/system/systemd-fsck@.service.d
@@ -67,6 +68,7 @@ restore_generator_config() {
 }
 
 cleanup() {
+    if [[ -n $failed_generator ]]; then umount -- "$failed_generator"; fi
     if declare -F cleanup_mkinitcpio_hook_tests >/dev/null; then cleanup_mkinitcpio_hook_tests; fi
     restore_generator_config
     if $created_config_dropins; then rm -f -- "$config_first" "$config_last"; fi
@@ -205,14 +207,24 @@ assert_blocked() {
     if grep -Eq 'Reboot is recommended|Would you like to reboot now|TEST SYSTEMCTL|VM freshness: reused verified image' "$log"; then
         fail "Unexpected positive verification or reboot advice in $1."
     fi
+    if $post_hook_status && grep -Fq 'error: command failed to execute correctly' "$log"; then
+        fail "Deferred verification unexpectedly failed a pacman hook in $1."
+    fi
+}
+
+run_manual_rebuild() {
+    local scenario=$1 log="$logs/$1.log" status=0
+    shift
+    printf '\nVM CHECKER CASE %s\n' "$scenario"
+    "$@" /usr/bin/limine-mkinitcpio >"$log" 2>&1 || status=$?
+    cat -- "$log"
+    printf 'VM LIMINE EXIT %s\n' "$status"
+    return "$status"
 }
 
 manual_rebuild() {
-    local scenario=$1 log="$logs/$1.log" status=0
-    printf '\nVM CHECKER CASE %s\n' "$scenario"
-    /usr/bin/limine-mkinitcpio >"$log" 2>&1 || status=$?
-    cat -- "$log"
-    [[ $status -eq 0 ]] || fail "Manual rebuild failed in $scenario."
+    local scenario=$1 log="$logs/$1.log"
+    run_manual_rebuild "$scenario" || fail "Manual rebuild failed in $scenario."
     grep -Fqx 'VM freshness: verified both published images after a manual rebuild' "$log"
     assert_state manual complete valid 0
     printf 'PASS %s: full manual rebuild verified both kernels\n' "$scenario"
@@ -390,6 +402,44 @@ SH
         extra_post_hook=
         printf '%s\n' 'PASS stock-post-hook-warning: install success did not complete an unsupported hook sequence'
         manual_rebuild recover-stock-post-hook-warning
+
+        removal_queue=/var/lib/limine/removed_kernels.list
+        [[ ! -e $removal_queue && ! -L $removal_queue ]] || fail 'The removal queue already exists.'
+        # A still-installed kernel exercises real queue cleanup without removing its entry.
+        printf '%s\n' linux-cachyos-lts >"$removal_queue"
+        run_manual_rebuild queued-removal
+        grep -Fq 'Limine kernel removal cleanup is still queued.' "$logs/queued-removal.log"
+        grep -Fq 'Clean up kernel entries if they are unused.' "$logs/queued-removal.log"
+        [[ ! -e $removal_queue && ! -L $removal_queue ]]
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS queued-removal: Limine cleared the queue while verification stayed pending'
+        manual_rebuild recover-queued-removal
+
+        generator=/usr/local/lib/boot-integrity-test/mkinitcpio
+        fault="$workspace/failed-mkinitcpio"
+        printf '%s\n' '#!/usr/bin/env bash' 'exit 42' >"$fault"
+        chmod 755 -- "$fault"
+        mount --bind "$fault" "$generator"
+        failed_generator=$generator
+        installer_status=0
+        run_manual_rebuild failed-installer || installer_status=$?
+        umount -- "$failed_generator"
+        failed_generator=
+        rm -- "$fault"
+        [[ $installer_status -eq 1 ]] || fail "Unexpected failed installer status: $installer_status."
+        grep -Fq 'Limine did not report a successful kernel installation.' "$logs/failed-installer.log"
+        grep -Fq 'Boot entries may be unusable. Do not reboot before repairing them.' "$logs/failed-installer.log"
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS failed-installer: Limine reported its own failure and verification stayed pending'
+        manual_rebuild recover-failed-installer
+
+        run_manual_rebuild unsupported-fallback env MKINITCPIO_FALLBACK=linux-cachyos-lts
+        grep -Fq 'Building fallback initramfs for linux-cachyos-lts' "$logs/unsupported-fallback.log"
+        grep -Fq 'Unsupported stock initramfs build.' "$logs/unsupported-fallback.log"
+        [[ -s $tree/linux-cachyos-lts/initramfs-fallback ]]
+        assert_state manual pending unknown 2
+        printf '%s\n' 'PASS unsupported-fallback: Limine deployed the fallback image while verification stayed pending'
+        manual_rebuild recover-unsupported-fallback
         printf '%s\n' 'POST HOOK CHECKER PROFILE PASS'
     else
         printf '%s\n' 'STOCK INPUT PROFILE PASS'

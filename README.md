@@ -27,8 +27,10 @@ boot inputs, including changes made outside pacman.
 [Pending deployment hook](examples/05-cachyos-boot-deployment-pending.hook)
 
 The example is for provider integration. Use a Limine build that reports
-the mkinitcpio install status to post-hooks and activate these components in
-order.
+the mkinitcpio install status to post-hooks. The VM pilot uses upstream
+commit `7138f95`, which comes after the `1.41.0` release. Activate these
+components in order.
+[Limine hook status](https://gitlab.com/Zesko/limine-entry-tool/-/commit/7138f958fd109cd294dade17f2fe7cde5768dd53)
 
 1. Install a compatible provider of `/usr/bin/cachyos-boot-check`.
 2. Install the pending hook in `/etc/pacman.d/hooks/`.
@@ -77,14 +79,20 @@ A checker-only update can proceed if the package owns no matched paths and
 the transaction changes no tracked boot inputs. A bundled upgrade that changes
 tracked files still runs the installed checker before package writes.
 
-Disable the provider's Limine boot hooks and generator integration before
-disabling the pending hook. To disable a manually installed hook, rename it
-so the name no longer ends in
-`.hook`. For a package-managed hook in `/usr/share/libalpm/hooks/`, mask it with
-a same-name symlink to `/dev/null` in the administrator hook directory. Disable
-both before removing the checker, switching bootloaders, or repairing a system
-whose boot partition the checker cannot verify. When re-enabling the integration,
-verify a full rebuild before relying on reboot advice.
+Before removing the checker, switching bootloaders, or repairing an unsupported
+boot layout, disable its integration in reverse activation order.
+
+1. Disable the provider's Limine pre- and post-hooks in `/etc/boot/hooks/` by
+   appending `.disabled` or removing their execute permissions. Remove the
+   provider's generator integration and restore the original generator.
+2. Disable the pacman pending hook. Rename an administrator-installed copy in
+   `/etc/pacman.d/hooks/` so its name no longer ends in `.hook`. To mask a
+   package-managed copy in `/usr/share/libalpm/hooks/`, create a same-name
+   symlink to `/dev/null` in `/etc/pacman.d/hooks/`.
+
+The Limine integration expects the pending record from the pacman hook during
+package transactions. When re-enabling the integration, verify a full rebuild
+before relying on reboot advice.
 
 With Snapper, this example sorts ahead of the snapshot and boot-lock wait
 hooks. Leave the example inactive on that layout until the provider

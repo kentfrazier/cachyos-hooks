@@ -3,6 +3,7 @@
 set -euo pipefail
 
 export MKINITCPIO_SYSTEMD_INPUT_REPORT=""
+# Include fallback invocations so registration can invalidate their preparation.
 if [[ ${HOOK_CALLER:-} == limine-mkinitcpio-install && $# -ge 5 &&
     $1 == --kernel && $3 == --no-cmdline && $4 == --generate ]]; then
     installer=$PPID

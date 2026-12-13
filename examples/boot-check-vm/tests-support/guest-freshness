@@ -27,6 +27,7 @@ from validator.transaction import _parent_and_start, current_alpm_transaction
 
 BOOT = Path("/boot")
 DB_LOCK = Path("/var/lib/pacman/db.lck")
+REMOVAL_QUEUE = Path("/var/lib/limine/removed_kernels.list")
 RUNTIME = Path("/run/boot-integrity-freshness")
 TICKET = RUNTIME / "ticket.json"
 STAGED = RUNTIME / "staged.json"
@@ -390,8 +391,8 @@ def installer_identity(fd, pid=None):
     return [pid, start, fd, lock.st_dev, lock.st_ino]
 
 
-def prepare_deployment(fd):
-    installer = installer_identity(fd)
+def prepare_deployment(fd, pid=None):
+    installer = installer_identity(fd, pid)
     if not POST_HOOK_STATUS and (module_dir == PILOT_LIBRARY or STOCK_REPORTS):
         try:
             require_pilot_integration()
@@ -404,6 +405,19 @@ def prepare_deployment(fd):
         require_pending(source, generation)
     else:
         generation = mark_pending(source)
+    # A manual rebuild invalidates the old receipt before checking whether
+    # this installer can provide evidence. Only evidence failures can be skipped.
+    try:
+        record_preparation(installer, source, generation)
+    except (InvalidArtifacts, TopologyInvalid, UnknownArtifacts, TopologyUnknown, OSError,
+            subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        if not POST_HOOK_STATUS:
+            raise
+        print(f"Boot check: {error} Image builds can continue while verification is pending.",
+              file=sys.stderr)
+
+
+def record_preparation(installer, source, generation):
     if POST_HOOK_STATUS:
         require_pilot_integration()
     try:
@@ -464,19 +478,20 @@ def register_build_report(fd, pid, release, output):
     if prepared["installer"] != installer_identity(fd, pid) or prepared["build_inputs"] is None:
         raise UnknownArtifacts("No verified preparation for this mkinitcpio build.")
     require_pending(prepared["source"], prepared["generation"])
-    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", release)
-            or Path(output).name != "initramfs"):
+    try:
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", release)
+                or Path(output).name != "initramfs"):
+            raise UnknownArtifacts("Unsupported stock initramfs build.")
+        directory = Path(output).parent
+        workspace = report_workspace(directory)
+        report = directory / f"{release}.systemd-inputs"
+        if (prepared["report_workspace"] not in (None, workspace)
+                or release in prepared["reported_releases"] or report.exists() or report.is_symlink()):
+            raise UnknownArtifacts("The installer repeated a build or changed workspaces.")
+    except (UnknownArtifacts, OSError):
         prepared["build_inputs"] = None
         write_record(PREPARED, prepared)
-        raise UnknownArtifacts("Unsupported stock initramfs build.")
-    directory = Path(output).parent
-    workspace = report_workspace(directory)
-    report = directory / f"{release}.systemd-inputs"
-    if (prepared["report_workspace"] not in (None, workspace)
-            or release in prepared["reported_releases"] or report.exists() or report.is_symlink()):
-        prepared["build_inputs"] = None
-        write_record(PREPARED, prepared)
-        raise UnknownArtifacts("The installer repeated a build or changed workspaces.")
+        raise
     prepared["report_workspace"] = workspace
     prepared["reported_releases"].append(release)
     write_record(PREPARED, prepared)
@@ -533,16 +548,20 @@ def systemd_build_evidence(directory, images, actual, previous):
     return reports
 
 
-def complete_deployment(fd, manifest=None):
-    if POST_HOOK_STATUS and os.environ.get("KERNEL_INSTALL_STATUS") != "success":
-        raise UnknownArtifacts("Limine did not report a successful kernel installation.")
-    if POST_HOOK_STATUS and os.path.lexists("/var/lib/limine/removed_kernels.list"):
-        raise UnknownArtifacts("Limine kernel removal cleanup is still queued.")
+def complete_deployment(fd, manifest=None, *, pid=None):
+    if POST_HOOK_STATUS:
+        if os.environ.get("KERNEL_INSTALL_STATUS") != "success":
+            raise UnknownArtifacts("Limine did not report a successful kernel installation.")
+        if os.path.lexists(REMOVAL_QUEUE):
+            raise UnknownArtifacts("Limine kernel removal cleanup is still queued.")
+        # Only the report binds the fresh build to the deployed initramfs.
+        if not SYSTEMD_REPORTS:
+            raise UnknownArtifacts("This profile requires native mkinitcpio reports.")
     if module_dir == PILOT_LIBRARY or STOCK_REPORTS:
         require_pilot_integration()
     prepared, _ = read_record(PREPARED)
     source = prepared["source"]
-    if source not in {"alpm", "manual"} or prepared["installer"] != installer_identity(fd):
+    if source not in {"alpm", "manual"} or prepared["installer"] != installer_identity(fd, pid):
         raise UnknownArtifacts("No preparation for this installer and boot partition lock.")
     generation = prepared["generation"]
     with inspect_deployment(source == "alpm", inherited_fd=fd,
@@ -635,8 +654,9 @@ def require_pilot_integration():
                 or current != expected):
             raise UnknownArtifacts("The packaged pilot's integration is absent or has changed.")
     if POST_HOOK_STATUS:
-        # The pinned stock hooks affect the EFI image, which the topology
-        # checker validates against the packaged binary after the install.
+        # Limine can continue after these hooks warn. Topology requires the
+        # packaged EFI binary and rejects config enrollment. The hash-warning
+        # hook only reports.
         allowed = profile["allowed_boot_hooks"]
         for path in LIMINE_STATUS_HOOKS:
             directory = path.parent
@@ -646,7 +666,7 @@ def require_pilot_integration():
                 raise UnknownArtifacts(f"The Limine hook directory is not protected: {directory}")
             active = {hook for hook in directory.iterdir()
                       if not hook.name.startswith(".") and not hook.name.endswith(".disabled")
-                      and hook.is_file() and os.access(hook, os.X_OK)}
+                      and hook.is_file() and os.access(hook, os.X_OK, effective_ids=True)}
             if path not in active:
                 raise UnknownArtifacts(f"The required Limine hook is disabled: {path}")
             for hook in active - {path}:
@@ -714,12 +734,14 @@ def main(args):
             complete()
         elif len(args) == 3 and args[0] == "built":
             built(args[1], args[2])
-        elif len(args) == 2 and args[0] == "deployment-prepare":
+        elif not POST_HOOK_STATUS and len(args) == 2 and args[0] == "deployment-prepare":
             prepare_deployment(int(args[1]))
+        elif POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-prepare":
+            prepare_deployment(int(args[1]), int(args[2]))
         elif POST_HOOK_STATUS and len(args) == 5 and args[0] == "deployment-report":
             register_build_report(int(args[1]), int(args[2]), args[3], args[4])
-        elif POST_HOOK_STATUS and len(args) == 2 and args[0] == "deployment-complete":
-            complete_deployment(int(args[1]))
+        elif POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-complete":
+            complete_deployment(int(args[1]), pid=int(args[2]))
         elif not POST_HOOK_STATUS and len(args) == 3 and args[0] == "deployment-complete":
             complete_deployment(int(args[1]), args[2])
         elif args != ["verify-guest"]:
@@ -736,10 +758,6 @@ def main(args):
         status = 2
     if protocol:
         print(f"cachyos-boot-check-v1:{('valid', 'invalid', 'unknown')[status]}")
-    if POST_HOOK_STATUS and args[:1] == ["deployment-prepare"]:
-        if status:
-            print("Boot check: Image builds can continue.", file=sys.stderr)
-        return 0
     return status
 
 

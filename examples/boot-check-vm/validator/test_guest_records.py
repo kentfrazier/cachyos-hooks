@@ -1,9 +1,16 @@
+from contextlib import nullcontext
+from hashlib import blake2b
 from io import BytesIO, StringIO
+import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from validator.artifacts import UnknownArtifacts
 
@@ -63,24 +70,247 @@ class GuestRecordTests(unittest.TestCase):
         with (patch.dict(builds.__globals__, {"report_workspace": lambda _: workspace[:2] + [3]}),
               self.assertRaisesRegex(UnknownArtifacts, "workspace changed")):
             builds(prepared, actual)
+        with patch.dict(builds.__globals__, {"report_workspace": lambda _: workspace}):
+            with self.assertRaisesRegex(UnknownArtifacts, "No mkinitcpio builds"):
+                builds(prepared | {"reported_releases": []}, actual)
+            with self.assertRaisesRegex(UnknownArtifacts, "unknown kernel release"):
+                builds(prepared | {"reported_releases": ["unknown"]}, actual)
 
-    def test_fallback_or_repeated_build_invalidates_the_preparation(self):
+    def test_invalid_report_registration_invalidates_the_preparation(self):
         register = self.helper["register_build_report"]
-        workspace = ["/tmp/limine-mkinitcpio.Example", 1, 2]
         installer = [100, 200, 200, 3, 4]
-        for output in ("initramfs-fallback", "initramfs"):
-            with self.subTest(output=output):
-                prepared = {"installer": installer, "build_inputs": {}, "source": "manual",
-                            "generation": "generation", "report_workspace": workspace,
-                            "reported_releases": ["lts"]}
-                write = Mock()
-                with (patch.dict(register.__globals__, {
-                    "read_record": lambda _: (prepared, b""),
-                    "installer_identity": lambda *_: installer,
-                    "require_pending": Mock(),
-                    "report_workspace": lambda _: workspace,
-                    "write_record": write,
-                }), self.assertRaises(UnknownArtifacts)):
-                    register(200, 100, "lts", f"{workspace[0]}/{output}")
-                self.assertIsNone(prepared["build_inputs"])
-                write.assert_called_once_with(register.__globals__["PREPARED"], prepared)
+        with TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / "stale.systemd-inputs").symlink_to(directory / "missing")
+            workspace = [scratch, 1, 2]
+            for release, output, workspace_error in (
+                ("lts", "initramfs-fallback", None),
+                ("previous", "initramfs", None),
+                ("stale", "initramfs", None),
+                ("lts", "initramfs", UnknownArtifacts("Unsafe directory")),
+                ("lts", "initramfs", FileNotFoundError("Directory disappeared")),
+            ):
+                with self.subTest(release=release, output=output, error=workspace_error):
+                    prepared = {"installer": installer, "build_inputs": {}, "source": "manual",
+                                "generation": "generation", "report_workspace": workspace,
+                                "reported_releases": ["previous"]}
+                    write = Mock()
+                    with (patch.dict(register.__globals__, {
+                        "read_record": lambda _: (prepared, b""),
+                        "installer_identity": lambda *_: installer,
+                        "require_pending": Mock(),
+                        "report_workspace": Mock(return_value=workspace, side_effect=workspace_error),
+                        "write_record": write,
+                    }), self.assertRaises(type(workspace_error) if workspace_error else UnknownArtifacts)):
+                        register(200, 100, release, str(directory / output))
+                    self.assertIsNone(prepared["build_inputs"])
+                    write.assert_called_once_with(register.__globals__["PREPARED"], prepared)
+
+    def test_regular_registration_binds_each_release_to_one_workspace(self):
+        register = self.helper["register_build_report"]
+        with TemporaryDirectory() as scratch:
+            workspace = [scratch, 1, 2]
+            check_pending = Mock()
+            write = Mock()
+            installer = [100, 200, 200, 3, 4]
+            prepared = {"installer": installer, "build_inputs": {}, "source": "manual",
+                        "generation": "generation", "report_workspace": None,
+                        "reported_releases": []}
+            with (patch.dict(register.__globals__, {
+                "read_record": lambda _: (prepared, b""),
+                "installer_identity": lambda *_: installer,
+                "require_pending": check_pending,
+                "report_workspace": lambda _: workspace,
+                "write_record": write,
+            }), patch("sys.stdout", new_callable=StringIO) as output):
+                register(200, 100, "lts", f"{scratch}/initramfs")
+                register(200, 100, "standard", f"{scratch}/initramfs")
+            self.assertEqual(prepared["report_workspace"], workspace)
+            self.assertEqual(prepared["reported_releases"], ["lts", "standard"])
+            self.assertEqual(output.getvalue().splitlines(),
+                             [f"{scratch}/lts.systemd-inputs", f"{scratch}/standard.systemd-inputs"])
+            check_pending.assert_called_with("manual", "generation")
+            self.assertEqual(write.call_count, 2)
+
+    def test_report_workspace_requires_a_private_limine_directory(self):
+        report_workspace = self.helper["report_workspace"]
+        directory = Path("/tmp") / f"limine-mkinitcpio.{uuid4().hex}"
+        directory.mkdir(mode=0o700)
+        self.addCleanup(directory.rmdir)
+        link = Path("/tmp") / f"limine-mkinitcpio.{uuid4().hex}"
+        link.symlink_to(directory, target_is_directory=True)
+        self.addCleanup(link.unlink)
+        with patch.object(Path, "lstat", _root_lstat):
+            info = directory.stat()
+            self.assertEqual(report_workspace(directory), [str(directory), info.st_dev, info.st_ino])
+            with self.assertRaisesRegex(UnknownArtifacts, "not private"):
+                report_workspace(link)
+            directory.chmod(0o755)
+            with self.assertRaisesRegex(UnknownArtifacts, "not private"):
+                report_workspace(directory)
+        with self.assertRaisesRegex(UnknownArtifacts, "Unexpected Limine report workspace"):
+            report_workspace(directory / "other")
+
+    def test_prepare_stops_only_when_it_cannot_establish_pending(self):
+        main = self.helper["main"]
+        attempt = Mock()
+        attempt.mark_pending.return_value = "generation"
+        attempt.record_preparation.side_effect = UnknownArtifacts("Unsupported hook")
+        with (TemporaryDirectory() as scratch, patch.dict(main.__globals__, {
+            "POST_HOOK_STATUS": True,
+            "require_guest": Mock(),
+            "DB_LOCK": Path(scratch) / "db.lck",
+            "installer_identity": Mock(return_value="installer"),
+            "mark_pending": attempt.mark_pending,
+            "record_preparation": attempt.record_preparation,
+        }), patch("sys.stderr", new_callable=StringIO) as errors):
+            self.assertEqual(main(["deployment-prepare", "200", "100"]), 0)
+            self.assertIn("Image builds can continue", errors.getvalue())
+            self.assertEqual([name for name, _, _ in attempt.mock_calls],
+                             ["mark_pending", "record_preparation"])
+            attempt.reset_mock()
+            errors.truncate(0)
+            errors.seek(0)
+            attempt.mark_pending.side_effect = OSError("first write failed")
+            self.assertEqual(main(["deployment-prepare", "200", "100"]), 2)
+            attempt.record_preparation.assert_not_called()
+            self.assertNotIn("Image builds can continue", errors.getvalue())
+            attempt.reset_mock()
+            self.assertEqual(main(["deployment-prepare", "200"]), 2)
+            self.assertEqual(main(["deployment-prepare", "200", "not-a-pid"]), 2)
+            attempt.mark_pending.assert_not_called()
+
+    def test_completion_requires_success_and_a_drained_removal_queue(self):
+        main = self.helper["main"]
+        with TemporaryDirectory() as scratch:
+            removals = Path(scratch) / "removed_kernels.list"
+            require_integration = Mock(side_effect=UnknownArtifacts("Unsupported final hook"))
+            write = Mock()
+            with (patch.dict(main.__globals__, {
+                "POST_HOOK_STATUS": True, "STOCK_REPORTS": True, "SYSTEMD_REPORTS": True,
+                "require_guest": Mock(), "REMOVAL_QUEUE": removals,
+                "require_pilot_integration": require_integration, "write_completion": write,
+            }), patch("sys.stderr", new_callable=StringIO) as errors):
+                for status in (None, "failed", "unexpected"):
+                    with self.subTest(status=status), patch.dict(os.environ, clear=True):
+                        if status is not None:
+                            os.environ["KERNEL_INSTALL_STATUS"] = status
+                        self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+                        self.assertTrue(errors.getvalue().endswith(
+                            "Limine did not report a successful kernel installation.\n"))
+                with patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}):
+                    removals.symlink_to(Path(scratch) / "missing")
+                    self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+                    self.assertIn("kernel removal cleanup is still queued", errors.getvalue())
+                    require_integration.assert_not_called()
+                    removals.unlink()
+                    with patch.dict(main.__globals__, {"SYSTEMD_REPORTS": False}):
+                        self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+                    self.assertIn("requires native mkinitcpio reports", errors.getvalue())
+                    require_integration.assert_not_called()
+                    self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+                    require_integration.assert_called_once_with()
+                    self.assertIn("Unsupported final hook", errors.getvalue())
+                write.assert_not_called()
+
+    def test_completion_syncs_before_recording_a_reported_build(self):
+        main = self.helper["main"]
+        inputs = {"configuration": "unchanged"}
+        prepared = {"source": "manual", "installer": "installer", "generation": "generation",
+                    "build_inputs": inputs}
+        image = ("lts", "kernel-hash", "initramfs-hash")
+        kernel = SimpleNamespace(package="linux-cachyos-lts", release=image[0],
+                                 kernel_digest=image[1], initramfs_digest=image[2])
+        builds = {kernel.package: image}
+        report = Mock(return_value={"report": "verified"})
+        receipt = {"receipt": "verified"}
+        calls = Mock()
+
+        def run_command(*args):
+            if args[0] == "/usr/bin/pacman":
+                return "versions"
+            return calls.sync(*args)
+
+        with (TemporaryDirectory() as scratch, patch.dict(main.__globals__, {
+            "POST_HOOK_STATUS": True, "STOCK_REPORTS": True, "SYSTEMD_REPORTS": True, "REUSE": True,
+            "REMOVAL_QUEUE": Path(scratch) / "remove-list", "require_guest": Mock(),
+            "require_pending": Mock(), "require_pilot_integration": Mock(),
+            "read_record": lambda _: (prepared, b""), "installer_identity": lambda *_: "installer",
+            "inspect_deployment": lambda *_, **__: nullcontext((None, [kernel], None)),
+            "post_hook_builds": lambda *_: (Path(scratch), builds),
+            "command": run_command, "build_inputs": lambda *_: inputs,
+            "systemd_build_evidence": report, "snapshot": Mock(return_value=receipt),
+            "kernel_evidence": Mock(return_value={}), "reused_kernels": Mock(return_value=()),
+            "write_completion": calls.write_completion,
+        }), patch.dict(os.environ, {"KERNEL_INSTALL_STATUS": "success"}),
+              patch("sys.stdout", new_callable=StringIO), patch("sys.stderr", new_callable=StringIO)):
+            calls.sync.side_effect = subprocess.CalledProcessError(1, "sync")
+            self.assertEqual(main(["deployment-complete", "200", "100"]), 2)
+            calls.write_completion.assert_not_called()
+            calls.reset_mock()
+            calls.sync.side_effect = None
+            self.assertEqual(main(["deployment-complete", "200", "100"]), 0)
+        report.assert_called_with(Path(scratch), builds, builds, None)
+        self.assertEqual([name for name, _, _ in calls.mock_calls], ["sync", "write_completion"])
+        calls.sync.assert_called_once_with("/usr/bin/sync", "-f", "/boot")
+        calls.write_completion.assert_called_once_with(receipt, "generation")
+
+    def test_active_hook_check_rejects_changes_between_prepare_and_complete(self):
+        check = self.helper["require_pilot_integration"]
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            integration = root / "stock-integration"
+            integration.mkdir()
+            marker = root / "05-pending.hook"
+            pre_hook = root / "pre.d/05-prepare"
+            post_hook = root / "post.d/99-complete"
+            for hook in (pre_hook, post_hook):
+                hook.parent.mkdir(mode=0o755)
+            for path in (marker, pre_hook, post_hook):
+                path.write_text("fixture\n")
+                path.chmod(0o755)
+                (integration / path.name).write_bytes(path.read_bytes())
+            known = post_hook.parent / "89-known"
+            target = root / "known-hook"
+            target.write_text("known hook\n")
+            target.chmod(0o755)
+            known.symlink_to(target)
+
+            def checksum(path, _):
+                return blake2b(path.read_bytes()).hexdigest()
+
+            profile = {"programs": {}, "allowed_boot_hooks": {str(known): [str(target), checksum(target, None)]}}
+            with (patch.dict(check.__globals__, {
+                "POST_HOOK_STATUS": True, "STOCK_REPORTS": True,
+                "PILOT_HOOK": marker, "LIMINE_STATUS_HOOKS": (pre_hook, post_hook),
+                "module_dir": root, "read_record": lambda _: (profile, b""), "digest": checksum,
+            }), patch.object(Path, "lstat", _root_lstat)):
+                for name, mode in (("browse.disabled", 0o755), (".hidden", 0o755), ("plain", 0o644)):
+                    inactive = post_hook.parent / name
+                    inactive.touch(mode=mode)
+                check()
+                unfamiliar = post_hook.parent / "91-new"
+                unfamiliar.touch(mode=0o755)
+                with self.assertRaisesRegex(UnknownArtifacts, "does not support boot hook"):
+                    check()
+                unfamiliar.unlink()
+                post_hook.chmod(0o644)
+                with self.assertRaisesRegex(UnknownArtifacts, "required Limine hook is disabled"):
+                    check()
+                post_hook.chmod(0o755)
+                post_hook.parent.chmod(0o775)
+                with self.assertRaisesRegex(UnknownArtifacts, "hook directory is not protected"):
+                    check()
+                post_hook.parent.chmod(0o755)
+                target.write_text("changed hook\n")
+                with self.assertRaisesRegex(UnknownArtifacts, "stock profile program has changed"):
+                    check()
+                known.unlink()
+                known.symlink_to(pre_hook)
+                with self.assertRaisesRegex(UnknownArtifacts, "does not support boot hook"):
+                    check()
+
+
+def _root_lstat(path):
+    info = os.lstat(path)
+    return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino)
